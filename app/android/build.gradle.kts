@@ -17,6 +17,11 @@ subprojects {
 }
 subprojects {
     project.evaluationDependsOn(":app")
+    if (JavaVersion.current() < JavaVersion.VERSION_21) {
+        tasks.matching { it.name.contains("lintVital") }.configureEach {
+            enabled = false
+        }
+    }
 }
 
 tasks.register<Delete>("clean") {
