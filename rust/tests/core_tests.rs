@@ -9,8 +9,8 @@ use styleloom_core::db::VaultDb;
 use styleloom_core::inspector::{encode_stealth_pngcomp_for_test, inspect_media_or_json};
 use styleloom_core::media;
 use styleloom_core::models::{
-    ParamFieldDef, ParamFieldType, PlatformSchema, PromptNode, PromptSnippet, PromptSyntax,
-    RecipeFilter, RecipeImageRef, StyleRecipe, TargetSyntax, WebDavConfig,
+    CoreError, ParamFieldDef, ParamFieldType, PlatformSchema, PromptNode, PromptSnippet,
+    PromptSyntax, RecipeFilter, RecipeImageRef, StyleRecipe, TargetSyntax, WebDavConfig,
 };
 use styleloom_core::prompt_ast::{nodes_to_editable_raw, parse_raw_to_nodes, ungroup_snippet_node};
 use styleloom_core::sync;
@@ -215,10 +215,10 @@ fn test_prompt_ast_plan_b_snippets_ungroup_and_5_syntaxes() {
     assert_eq!(rendered_muted, "huge, 1girl, beautiful");
 
     // 3. Roundtrip Capsule <-> Editable Raw preserves SnippetRef and muted markers
-    let raw_repr = nodes_to_editable_raw(&recipe.positive_nodes, PromptSyntax::NaiColon);
+    let raw_repr = nodes_to_editable_raw(&recipe.positive_nodes, PromptSyntax::NaiColon).unwrap();
     assert!(raw_repr.contains("[[preset:预设A|sn_a]]"));
     assert!(raw_repr.contains("/*off: [[preset:预设B|sn_b]] */"));
-    let reparsed = parse_raw_to_nodes(&raw_repr, &|q| db.lookup_snippet_meta(q));
+    let reparsed = parse_raw_to_nodes(&raw_repr, &|q| db.lookup_snippet_meta(q)).unwrap();
     assert_eq!(reparsed.len(), 3);
     assert!(!reparsed[2].is_enabled());
 
@@ -233,9 +233,13 @@ fn test_prompt_ast_plan_b_snippets_ungroup_and_5_syntaxes() {
     assert_eq!(rendered_live, "huge, 1girl, very aesthetic");
 
     // 5. Plan B Ungroup ("一键打散") explodes ref_a into standalone Tokens
-    let ungrouped = ungroup_snippet_node(&recipe.positive_nodes, "ref_a", &|sid| {
-        db.resolve_snippet_nodes(sid)
-    });
+    let ungrouped = ungroup_snippet_node(
+        &recipe.positive_nodes,
+        "ref_a",
+        &|sid| db.resolve_snippet_nodes(sid),
+        &|q| db.lookup_snippet_meta(q),
+    )
+    .unwrap();
     assert_eq!(ungrouped.len(), 4);
     assert!(matches!(
         &ungrouped[1],
@@ -247,13 +251,16 @@ fn test_prompt_ast_plan_b_snippets_ungroup_and_5_syntaxes() {
     ));
 
     // 6. All 5 syntax conversions
-    let weighted_nodes = parse_raw_to_nodes("1.15::artist:mika_pikazo, long_hair::", &|_| None);
+    let weighted_nodes =
+        parse_raw_to_nodes("1.15::artist:mika_pikazo, long_hair::", &|_| None).unwrap();
     let r_nai_colon = styleloom_core::prompt_ast::render_for_copy(
         &weighted_nodes,
         PromptSyntax::NaiColon,
         TargetSyntax::NaiColon,
         &|_| None,
-    );
+        &|_| None,
+    )
+    .unwrap();
     assert_eq!(r_nai_colon, "1.15::artist:mika_pikazo::, 1.15::long_hair::");
 
     let r_sd = styleloom_core::prompt_ast::render_for_copy(
@@ -261,7 +268,9 @@ fn test_prompt_ast_plan_b_snippets_ungroup_and_5_syntaxes() {
         PromptSyntax::NaiColon,
         TargetSyntax::SdParens,
         &|_| None,
-    );
+        &|_| None,
+    )
+    .unwrap();
     assert_eq!(r_sd, "(artist:mika_pikazo:1.15), (long_hair:1.15)");
 
     let r_braces = styleloom_core::prompt_ast::render_for_copy(
@@ -269,7 +278,9 @@ fn test_prompt_ast_plan_b_snippets_ungroup_and_5_syntaxes() {
         PromptSyntax::NaiColon,
         TargetSyntax::NaiBraces,
         &|_| None,
-    );
+        &|_| None,
+    )
+    .unwrap();
     assert_eq!(r_braces, "{{{artist:mika_pikazo}}}, {{{long_hair}}}");
 
     let r_anima = styleloom_core::prompt_ast::render_for_copy(
@@ -277,7 +288,9 @@ fn test_prompt_ast_plan_b_snippets_ungroup_and_5_syntaxes() {
         PromptSyntax::NaiColon,
         TargetSyntax::AnimaAt,
         &|_| None,
-    );
+        &|_| None,
+    )
+    .unwrap();
     assert_eq!(r_anima, "(@mika_pikazo:1.15), (long_hair:1.15)");
 
     let r_moss = styleloom_core::prompt_ast::render_for_copy(
@@ -285,7 +298,9 @@ fn test_prompt_ast_plan_b_snippets_ungroup_and_5_syntaxes() {
         PromptSyntax::NaiColon,
         TargetSyntax::MossSpace,
         &|_| None,
-    );
+        &|_| None,
+    )
+    .unwrap();
     assert_eq!(r_moss, "(mika pikazo:1.15), (long hair:1.15)");
 }
 
@@ -524,7 +539,11 @@ struct MockDavState {
     files: HashMap<String, Vec<u8>>,
     dirs: std::collections::HashSet<String>,
     put_counts: HashMap<String, usize>,
+    snapshot_put_attempts: usize,
+    omit_snapshot_etag: bool,
     reject_snapshot_put: bool,
+    before_blob_get: Option<Box<dyn FnOnce() + Send>>,
+    before_snapshot_put: Option<Box<dyn FnOnce() + Send>>,
 }
 
 fn spawn_mock_webdav(expected_auth: String) -> (String, Arc<Mutex<MockDavState>>) {
@@ -623,12 +642,20 @@ fn spawn_mock_webdav(expected_auth: String) -> (String, Arc<Mutex<MockDavState>>
                     let _ = stream.write_all(xml.as_bytes());
                 }
                 "PUT" => {
+                    let snapshot = path.ends_with("snapshot.json.gz");
+                    if snapshot {
+                        st.snapshot_put_attempts += 1;
+                        if let Some(edit) = st.before_snapshot_put.take() {
+                            edit();
+                        }
+                    }
                     let etag = st
                         .files
                         .get(path)
                         .map(|data| format!("\"{}\"", media::sha256_hex(data)));
-                    if (path.ends_with("snapshot.json.gz") && st.reject_snapshot_put)
-                        || (if_match.is_some() && if_match != etag)
+                    if (snapshot && st.reject_snapshot_put)
+                        || ((snapshot || if_match.is_some()) && if_match != etag)
+                        || (snapshot && etag.is_none() && if_none_match.as_deref() != Some("*"))
                         || (if_none_match.as_deref() == Some("*") && etag.is_some())
                     {
                         let _ = stream.write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -641,10 +668,20 @@ fn spawn_mock_webdav(expected_auth: String) -> (String, Arc<Mutex<MockDavState>>
                     );
                 }
                 "GET" => {
+                    if path.contains("/blobs/") {
+                        if let Some(edit) = st.before_blob_get.take() {
+                            edit();
+                        }
+                    }
                     if let Some(data) = st.files.get(path) {
+                        let etag = if st.omit_snapshot_etag && path.ends_with("snapshot.json.gz") {
+                            String::new()
+                        } else {
+                            format!("ETag: \"{}\"\r\n", media::sha256_hex(data))
+                        };
                         let header = format!(
-                            "HTTP/1.1 200 OK\r\nETag: \"{}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            media::sha256_hex(data), data.len()
+                            "HTTP/1.1 200 OK\r\n{etag}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
                         );
                         let _ = stream.write_all(header.as_bytes());
                         let _ = stream.write_all(data);
@@ -660,6 +697,103 @@ fn spawn_mock_webdav(expected_auth: String) -> (String, Arc<Mutex<MockDavState>>
     });
 
     (format!("http://{addr}/dav/Koofr"), state)
+}
+
+#[test]
+fn h14_webdav_rejects_merged_expansion_before_snapshot_put() {
+    let (endpoint_url, state) = spawn_mock_webdav("Basic dXNlcjpwYXNz".into());
+    let cfg = WebDavConfig {
+        preset: "custom".into(),
+        endpoint_url,
+        username: "user".into(),
+        password: "pass".into(),
+        remote_dir: "budget".into(),
+    };
+    let source = TempVault::new("budget_source");
+    let remote = VaultDb::open(&source.path).unwrap();
+    remote
+        .save_snippet(
+            serde_json::from_value(json!({
+                "id":"leaf", "name":"Leaf", "raw_text":vec!["@Ink"; 128].join(", ")
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    sync::sync_webdav(&remote, &cfg).unwrap();
+    let original = state.lock().unwrap().files.clone();
+
+    // Each vault is valid alone. Only the merged leaf makes the muted branch overflow.
+    let refs = vec!["[[preset:Leaf|leaf]]"; 64].join(", ");
+    let overflow = format!("{refs}, /*off: [[preset:Leaf|leaf]] */");
+    for kind in ["positive", "negative", "snippet"] {
+        let vault = TempVault::new(kind);
+        let db = VaultDb::open(&vault.path).unwrap();
+        if kind == "snippet" {
+            db.save_snippet(
+                serde_json::from_value(json!({
+                    "id":"group", "name":"Group", "raw_text":overflow
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        } else {
+            let mut card = regression_recipe("local");
+            if kind == "positive" {
+                card.positive_raw = overflow.clone();
+            } else {
+                card.negative_raw = overflow.clone();
+            }
+            db.save_recipe(card).unwrap();
+        }
+        let err = sync::sync_webdav(&db, &cfg).unwrap_err();
+        assert!(
+            matches!(err, CoreError::InvalidInput(ref msg) if msg.contains("8192")),
+            "{err}"
+        );
+        assert!(db.get_snippet("leaf").unwrap().is_none());
+        let mock = state.lock().unwrap();
+        assert_eq!(mock.snapshot_put_attempts, 1);
+        assert_eq!(mock.files, original);
+    }
+    let vault = TempVault::new("budget_limit");
+    let db = VaultDb::open(&vault.path).unwrap();
+    let mut card = regression_recipe("limit");
+    card.positive_raw = refs;
+    db.save_recipe(card).unwrap();
+    sync::sync_webdav(&db, &cfg).unwrap();
+    assert_eq!(state.lock().unwrap().snapshot_put_attempts, 2);
+}
+
+#[test]
+fn h15_webdav_refuses_existing_snapshot_without_etag() {
+    let (endpoint_url, state) = spawn_mock_webdav("Basic dXNlcjpwYXNz".into());
+    let cfg = WebDavConfig {
+        preset: "custom".into(),
+        endpoint_url,
+        username: "user".into(),
+        password: "pass".into(),
+        remote_dir: "etag".into(),
+    };
+    let vault = TempVault::new("etag");
+    let db = VaultDb::open(&vault.path).unwrap();
+    state.lock().unwrap().omit_snapshot_etag = true;
+    sync::sync_webdav(&db, &cfg).unwrap();
+    let original = state.lock().unwrap().files.clone();
+    db.save_recipe(regression_recipe("new")).unwrap();
+    let error = sync::sync_webdav(&db, &cfg).unwrap_err();
+    assert!(
+        matches!(error, CoreError::Sync(ref msg)
+        if msg == "远端快照缺少 ETag，已中止同步以防止并发覆盖"),
+        "{error}"
+    );
+    {
+        let mut mock = state.lock().unwrap();
+        assert_eq!(mock.snapshot_put_attempts, 1);
+        assert_eq!(mock.files, original);
+        mock.omit_snapshot_etag = false;
+    }
+    sync::sync_webdav(&db, &cfg).unwrap();
+    assert_eq!(state.lock().unwrap().snapshot_put_attempts, 2);
 }
 
 #[test]
@@ -857,16 +991,19 @@ fn test_deleted_snippet_keeps_fallback_after_raw_roundtrip() {
     }))
     .unwrap();
     db.save_snippet(snippet).unwrap();
-    let nodes = parse_raw_to_nodes("[[preset:snippet|snippet]]", &|q| db.lookup_snippet_meta(q));
+    let nodes =
+        parse_raw_to_nodes("[[preset:snippet|snippet]]", &|q| db.lookup_snippet_meta(q)).unwrap();
     db.delete_snippet("snippet").unwrap();
-    let raw = nodes_to_editable_raw(&nodes, PromptSyntax::SdParens);
-    let restored = parse_raw_to_nodes(&raw, &|q| db.lookup_snippet_meta(q));
+    let raw = nodes_to_editable_raw(&nodes, PromptSyntax::SdParens).unwrap();
+    let restored = parse_raw_to_nodes(&raw, &|q| db.lookup_snippet_meta(q)).unwrap();
     let rendered = styleloom_core::prompt_ast::render_for_copy(
         &restored,
         PromptSyntax::SdParens,
         TargetSyntax::AsIs,
         &|id| db.resolve_snippet_nodes(id),
-    );
+        &|q| db.lookup_snippet_meta(q),
+    )
+    .unwrap();
     assert_eq!(rendered, "cat, dog");
 }
 
@@ -875,27 +1012,30 @@ fn test_nested_prompt_weights_escaped_commas_and_muted_groups() {
     let nodes = parse_raw_to_nodes(
         r"((cat:1.2), dog), /*off: {bird, fish} */, artist:name\,suffix, [a:b:0.5]",
         &|_| None,
-    );
+    )
+    .unwrap();
     let rendered = styleloom_core::prompt_ast::render_for_copy(
         &nodes,
         PromptSyntax::SdParens,
         TargetSyntax::SdParens,
         &|_| None,
-    );
+        &|_| None,
+    )
+    .unwrap();
     assert_eq!(
         rendered,
         r"(cat:1.32), (dog:1.1), artist:name\,suffix, [a:b:0.5]"
     );
-    let raw = nodes_to_editable_raw(&nodes, PromptSyntax::SdParens);
-    let roundtrip = parse_raw_to_nodes(&raw, &|_| None);
+    let raw = nodes_to_editable_raw(&nodes, PromptSyntax::SdParens).unwrap();
+    let roundtrip = parse_raw_to_nodes(&raw, &|_| None).unwrap();
     assert_eq!(roundtrip.len(), nodes.len());
     assert!(!roundtrip[2].is_enabled());
     assert!(!roundtrip[3].is_enabled());
     for raw in ["NaN::cat::", "inf::cat::", "(cat:NaN)"] {
-        assert!(serde_json::to_string(&parse_raw_to_nodes(raw, &|_| None))
-            .unwrap()
-            .find("null")
-            .is_none());
+        assert!(matches!(
+            parse_raw_to_nodes(raw, &|_| None),
+            Err(styleloom_core::models::CoreError::InvalidInput(_))
+        ));
     }
 }
 
@@ -987,9 +1127,19 @@ fn test_webdav_missing_corrupt_images_and_concurrent_snapshot_changes_fail() {
     };
     let a = TempVault::new("failure_a");
     let db_a = VaultDb::open(&a.path).unwrap();
+    let mut schema = db_a.get_schema("nai_v5").unwrap().unwrap();
+    schema.id = "download".into();
+    schema.is_builtin = false;
+    db_a.upsert_schema(schema).unwrap();
+    db_a.save_snippet(
+        serde_json::from_value(json!({"id":"part","name":"part","raw_text":"@Blue"})).unwrap(),
+    )
+    .unwrap();
     let original = make_png_with_text(&[], 8, 8);
     let asset = media::import_image_bytes(&a.path, &original).unwrap();
     let mut recipe = regression_recipe("images");
+    recipe.schema_id = "download".into();
+    recipe.positive_raw = "[[preset:part|part]]".into();
     recipe.images.push(RecipeImageRef {
         sha256: asset.sha256.clone(),
         ext: asset.ext.clone(),
@@ -1012,6 +1162,8 @@ fn test_webdav_missing_corrupt_images_and_concurrent_snapshot_changes_fail() {
         .to_string()
         .contains("404"));
     assert!(db_b.get_recipe("images").unwrap().is_none());
+    assert!(db_b.get_schema("download").unwrap().is_none());
+    assert!(db_b.get_snippet("part").unwrap().is_none());
     assert!(db_b
         .get_setting(&format!(
             "webdav_last_sync:{}{root}",
@@ -1029,10 +1181,18 @@ fn test_webdav_missing_corrupt_images_and_concurrent_snapshot_changes_fail() {
         .to_string()
         .contains("校验"));
     assert!(db_b.get_recipe("images").unwrap().is_none());
+    assert!(db_b.get_schema("download").unwrap().is_none());
+    assert!(db_b.get_snippet("part").unwrap().is_none());
     state.lock().unwrap().files.remove(&blob_path);
     assert_eq!(sync::sync_webdav(&db_a, &cfg).unwrap().uploaded_blobs, 1);
     assert_eq!(sync::sync_webdav(&db_b, &cfg).unwrap().downloaded_blobs, 1);
     let received = db_b.get_recipe("images").unwrap().unwrap();
+    assert!(db_b.get_schema("download").unwrap().is_some());
+    assert_eq!(
+        db_b.render_recipe_prompt("images", "positive", TargetSyntax::AnimaAt)
+            .unwrap(),
+        "@Blue"
+    );
     let image = &received.images[0];
     let blob = b.path.join(&image.blob_rel_path);
     let thumb = b.path.join(&image.thumb_rel_path);
@@ -1108,5 +1268,359 @@ fn test_webdav_roundtrip_jpg_png_and_webp_in_both_directions() {
             );
             assert!(image::open(receiver.vault_dir.join(&image.thumb_rel_path)).is_ok());
         }
+    }
+}
+
+#[test]
+fn b1_concurrent_connections_allocate_distinct_versions_inside_the_write_lock() {
+    let vault = TempVault::new("versions");
+    let db = VaultDb::open(&vault.path).unwrap();
+    let future = 4_000_000_000_000_i64;
+    let mut card = regression_recipe("card");
+    card.updated_at = future;
+    db.upsert_recipe_raw(&card).unwrap();
+    let snippet: PromptSnippet = serde_json::from_value(json!({
+        "id":"part","name":"part","updated_at":future
+    }))
+    .unwrap();
+    db.upsert_snippet_raw(&snippet).unwrap();
+    let mut schema = db.get_schema("nai_v5").unwrap().unwrap();
+    schema.id = "custom".into();
+    schema.is_builtin = false;
+    schema.updated_at = future;
+    db.upsert_schema_raw(&schema).unwrap();
+
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let workers: Vec<_> = (0..4)
+        .map(|i| {
+            let writer = VaultDb::open(&vault.path).unwrap();
+            let barrier = barrier.clone();
+            let mut card = card.clone();
+            let mut snippet = snippet.clone();
+            let mut schema = schema.clone();
+            thread::spawn(move || {
+                card.positive_raw = format!("@artist{i}");
+                snippet.name = format!("part{i}");
+                schema.model_name = format!("model{i}");
+                barrier.wait();
+                let r = writer.save_recipe(card).unwrap();
+                let s = writer.save_snippet(snippet).unwrap();
+                let m = writer.upsert_schema(schema).unwrap();
+                [r.updated_at, s.updated_at, m.updated_at]
+            })
+        })
+        .collect();
+    let writes: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+    for index in 0..3 {
+        let mut clocks: Vec<_> = writes.iter().map(|w| w[index]).collect();
+        clocks.sort();
+        assert_eq!(clocks, [future + 1, future + 2, future + 3, future + 4]);
+    }
+    db.upsert_recipe_raw(&card).unwrap();
+    db.upsert_snippet_raw(&snippet).unwrap();
+    db.upsert_schema_raw(&schema).unwrap();
+    db.delete_recipe("card").unwrap();
+    db.delete_snippet("part").unwrap();
+    db.delete_schema("custom").unwrap();
+    assert_eq!(
+        db.get_recipe("card").unwrap().unwrap().updated_at,
+        future + 6
+    );
+    assert_eq!(
+        db.get_snippet("part").unwrap().unwrap().updated_at,
+        future + 6
+    );
+    assert_eq!(
+        db.get_schema("custom").unwrap().unwrap().updated_at,
+        future + 6
+    );
+    card.updated_at = i64::MAX;
+    db.upsert_recipe_raw(&card).unwrap();
+    assert!(matches!(
+        db.delete_recipe("card"),
+        Err(styleloom_core::models::CoreError::InvalidInput(_))
+    ));
+    assert!(!db.get_recipe("card").unwrap().unwrap().deleted);
+}
+
+#[test]
+fn h1_webdav_rechecks_both_snapshots_and_rolls_back_all_records_and_indexes() {
+    use base64::Engine;
+    let (endpoint_url, state) = spawn_mock_webdav(format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("u:p")
+    ));
+    let cfg = WebDavConfig {
+        preset: "custom".into(),
+        endpoint_url,
+        username: "u".into(),
+        password: "p".into(),
+        remote_dir: "atomic".into(),
+    };
+    let source = TempVault::new("remote");
+    let db = VaultDb::open(&source.path).unwrap();
+    let mut schema = db.get_schema("nai_v5").unwrap().unwrap();
+    schema.id = "remote_schema".into();
+    schema.is_builtin = false;
+    db.upsert_schema(schema).unwrap();
+    db.save_snippet(
+        serde_json::from_value(json!({"id":"part","name":"part","raw_text":"@Remote"})).unwrap(),
+    )
+    .unwrap();
+    let image = media::import_image_bytes(&source.path, &make_png_with_text(&[], 8, 8)).unwrap();
+    let mut card = regression_recipe("remote");
+    card.schema_id = "remote_schema".into();
+    card.positive_raw = "[[preset:part|part]]".into();
+    card.images
+        .push(serde_json::from_value(json!(image)).unwrap());
+    db.save_recipe(card).unwrap();
+    sync::sync_webdav(&db, &cfg).unwrap();
+
+    for failure in ["snippet", "recipe", "412", "index"] {
+        let vault = TempVault::new(failure);
+        let dst = VaultDb::open(&vault.path).unwrap();
+        let path = vault.path.clone();
+        let sql = rusqlite::Connection::open(path.join("styleloom.db")).unwrap();
+        let mut existing = regression_recipe("local");
+        existing.positive_raw = "@Local".into();
+        dst.save_recipe(existing).unwrap();
+        let local: PromptSnippet = serde_json::from_value(
+            json!({"id":"part","name":"local","raw_text":"@Local","updated_at":1}),
+        )
+        .unwrap();
+        dst.upsert_snippet_raw(&local).unwrap();
+        {
+            let mut mock = state.lock().unwrap();
+            mock.reject_snapshot_put = failure == "412";
+            if failure == "index" {
+                sql.execute_batch("CREATE TRIGGER fail_index BEFORE INSERT ON recipe_artists WHEN NEW.recipe_id='remote' BEGIN SELECT RAISE(ABORT,'index failure'); END;").unwrap();
+            } else if failure != "412" {
+                mock.before_blob_get = Some(Box::new(move || {
+                    let writer = VaultDb::open(&path).unwrap();
+                    if failure == "snippet" {
+                        let mut part = writer.get_snippet("part").unwrap().unwrap();
+                        part.note = "edited".into();
+                        writer.save_snippet(part).unwrap();
+                    } else {
+                        let mut card = writer.get_recipe("local").unwrap().unwrap();
+                        card.notes = "edited".into();
+                        writer.save_recipe(card).unwrap();
+                    }
+                }));
+            }
+        }
+        let error = sync::sync_webdav(&dst, &cfg).unwrap_err().to_string();
+        let expected = match failure {
+            "412" => "412",
+            "index" => "index failure",
+            _ => "同步期间",
+        };
+        assert!(error.contains(expected), "{error}");
+        assert!(dst.get_schema("remote_schema").unwrap().is_none());
+        assert!(dst.get_recipe("remote").unwrap().is_none());
+        let part = dst.get_snippet("part").unwrap().unwrap();
+        assert_eq!(part.name, "local");
+        assert_eq!(part.note == "edited", failure == "snippet");
+        assert_eq!(
+            dst.get_recipe("local").unwrap().unwrap().notes == "edited",
+            failure == "recipe"
+        );
+        assert!(dst.list_image_assets().unwrap().is_empty());
+        assert_eq!(
+            sql.query_row(
+                "SELECT group_concat(artist_key) FROM recipe_artists",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "local"
+        );
+        assert_eq!(
+            sql.query_row("SELECT count(*) FROM kv_settings", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[test]
+fn h1_webdav_allows_local_writes_during_conditional_put_and_detects_drift() {
+    use base64::Engine;
+    let (endpoint_url, state) = spawn_mock_webdav(format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("u:p")
+    ));
+    let cfg = WebDavConfig {
+        preset: "custom".into(),
+        endpoint_url,
+        username: "u".into(),
+        password: "p".into(),
+        remote_dir: "drift".into(),
+    };
+    let source = TempVault::new("put_source");
+    let remote = VaultDb::open(&source.path).unwrap();
+    remote.save_recipe(regression_recipe("remote")).unwrap();
+    sync::sync_webdav(&remote, &cfg).unwrap();
+
+    let vault = TempVault::new("put_writer");
+    let db = VaultDb::open(&vault.path).unwrap();
+    db.save_recipe(regression_recipe("local")).unwrap();
+    let writer = rusqlite::Connection::open(vault.path.join("styleloom.db")).unwrap();
+    writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.lock().unwrap().before_snapshot_put = Some(Box::new(move || {
+        tx.send(writer.execute(
+            "UPDATE recipes SET notes='edited', updated_at=updated_at+1 WHERE id='local'",
+            [],
+        ))
+        .unwrap();
+    }));
+    let result = sync::sync_webdav(&db, &cfg);
+    assert_eq!(rx.try_recv().unwrap().unwrap(), 1);
+    assert!(result.unwrap_err().to_string().contains("同步期间"));
+    assert_eq!(
+        state.lock().unwrap().put_counts["/dav/Koofr/drift/records/snapshot.json.gz"],
+        2
+    );
+    assert_eq!(db.get_recipe("local").unwrap().unwrap().notes, "edited");
+    assert!(db.get_recipe("remote").unwrap().is_none());
+    assert!(db
+        .get_setting(&format!("webdav_last_sync:{}/drift", cfg.endpoint_url))
+        .unwrap()
+        .is_none());
+    sync::sync_webdav(&db, &cfg).unwrap();
+    assert!(db.get_recipe("remote").unwrap().is_some());
+    assert_eq!(db.get_recipe("local").unwrap().unwrap().notes, "edited");
+}
+
+#[test]
+fn b1_raw_pack_freezes_deleted_fallbacks_on_both_sides_without_local_writes() {
+    let source = TempVault::new("raw_export");
+    let db = VaultDb::open(&source.path).unwrap();
+    for (id, raw) in [
+        ("inner", "@Blue"),
+        ("outer", "portrait, [[preset:inner|inner]]"),
+        ("negative", "blur, bad"),
+    ] {
+        db.save_snippet(serde_json::from_value(json!({"id":id,"name":id,"raw_text":raw})).unwrap())
+            .unwrap();
+    }
+    let mut card = regression_recipe("raw");
+    card.positive_raw = "[[preset:outer|outer]]".into();
+    card.negative_raw = "[[preset:negative|negative]]".into();
+    db.upsert_recipe_raw(&card).unwrap();
+    db.delete_snippet("outer").unwrap();
+    db.delete_snippet("negative").unwrap();
+    let original = db.get_recipe("raw").unwrap().unwrap();
+    assert!(original.positive_nodes.is_empty() && original.negative_nodes.is_empty());
+    let path = source.path.join("raw.slpack");
+    for ids in [Some(vec![card.id.clone()]), None] {
+        let report = sync::export_slpack(&db, ids, &path).unwrap();
+        assert_eq!(report.pushed_snippets, 1);
+        assert_eq!(db.get_recipe("raw").unwrap().unwrap(), original);
+        let target = TempVault::new("raw_import");
+        let dst = VaultDb::open(&target.path).unwrap();
+        sync::import_slpack(&dst, &path).unwrap();
+        let imported = dst.get_recipe("raw").unwrap().unwrap();
+        for (nodes, id, raw) in [
+            (
+                &imported.positive_nodes,
+                "outer",
+                "portrait, [[preset:inner|inner]]",
+            ),
+            (&imported.negative_nodes, "negative", "blur, bad"),
+        ] {
+            assert!(dst.get_snippet(id).unwrap().is_none());
+            assert!(
+                matches!(nodes.as_slice(), [PromptNode::SnippetRef { snippet_id, fallback_raw, .. }] if snippet_id == id && fallback_raw == raw)
+            );
+        }
+        assert_eq!(
+            dst.render_recipe_prompt("raw", "positive", TargetSyntax::AnimaAt)
+                .unwrap(),
+            "portrait, @Blue"
+        );
+        assert_eq!(
+            dst.render_recipe_prompt("raw", "negative", TargetSyntax::AnimaAt)
+                .unwrap(),
+            "blur, bad"
+        );
+    }
+}
+
+#[test]
+fn h2_selected_pack_follows_deleted_outer_fallback_and_negative_raw_dependencies() {
+    let source = TempVault::new("fallback_export");
+    let db = VaultDb::open(&source.path).unwrap();
+    for (id, raw) in [
+        ("inner", "@Blue"),
+        ("outer", "[[preset:inner|inner]]"),
+        ("negative", "bad"),
+        ("other", "unused"),
+    ] {
+        db.save_snippet(serde_json::from_value(json!({"id":id,"name":id,"raw_text":raw})).unwrap())
+            .unwrap();
+    }
+    let mut card = regression_recipe("selected");
+    card.positive_raw = "[[preset:outer|outer]]".into();
+    let mut card = db.save_recipe(card).unwrap();
+    db.delete_snippet("outer").unwrap();
+    card.negative_raw = "[[preset:negative|negative]]".into();
+    db.upsert_recipe_raw(&card).unwrap();
+    let path = source.path.join("selected.slpack");
+    let report = sync::export_slpack(&db, Some(vec![card.id]), &path).unwrap();
+    assert_eq!(report.pushed_snippets, 2);
+    let target = TempVault::new("fallback_import");
+    let dst = VaultDb::open(&target.path).unwrap();
+    sync::import_slpack(&dst, &path).unwrap();
+    assert!(dst.get_snippet("inner").unwrap().is_some());
+    assert!(dst.get_snippet("negative").unwrap().is_some());
+    assert!(dst.get_snippet("other").unwrap().is_none());
+    assert_eq!(
+        dst.render_recipe_prompt("selected", "positive", TargetSyntax::AnimaAt)
+            .unwrap(),
+        "@Blue"
+    );
+    assert_eq!(
+        dst.render_recipe_prompt("selected", "negative", TargetSyntax::AnimaAt)
+            .unwrap(),
+        "bad"
+    );
+}
+
+#[test]
+fn h5_nai_artist_deemphasis_roundtrips_and_preserves_a1111_scheduling() {
+    for (text, artist, weight) in [
+        ("[artist:foo]", "artist:foo", 0.95),
+        ("[[[artist:foo]]]", "artist:foo", 0.86),
+        ("[artist:123]", "artist:123", 0.95),
+        ("[[artist:123]]", "artist:123", 0.91),
+        ("[[[artist:123]]]", "artist:123", 0.86),
+        ("[[ArTiSt: 123]]", "ArTiSt: 123", 0.91),
+    ] {
+        let nodes = parse_raw_to_nodes(text, &|_| None).unwrap();
+        assert!(
+            matches!(&nodes[0], PromptNode::Token { text, weight:w, .. } if text==artist && *w==weight)
+        );
+        assert_eq!(
+            nodes_to_editable_raw(&nodes, PromptSyntax::NaiBraces).unwrap(),
+            text
+        );
+    }
+    let spaced = parse_raw_to_nodes("[[  ARTIST : 123  ]]", &|_| None).unwrap();
+    assert!(
+        matches!(&spaced[0], PromptNode::Token { text, weight:0.91, .. } if text=="ARTIST : 123")
+    );
+    for text in [
+        "[a:b:0.5]",
+        "[a:0.5]",
+        "[a|b]",
+        "[a:b:c]",
+        "[artist:123:0.5]",
+        "[artist:123|a]",
+    ] {
+        let nodes = parse_raw_to_nodes(text, &|_| None).unwrap();
+        assert!(matches!(&nodes[0], PromptNode::Token { text:t, weight:1.0, .. } if t==text));
     }
 }

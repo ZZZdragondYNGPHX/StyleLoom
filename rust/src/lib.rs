@@ -1,17 +1,25 @@
+pub mod alchemy;
+pub mod archaeology;
 pub mod builtin_schemas;
 pub mod db;
+pub mod graph;
 pub mod inspector;
+pub mod lint;
 pub mod media;
 pub mod models;
 pub mod prompt_ast;
+pub mod semantic;
+pub mod sweep;
 pub mod sync;
+pub mod visual;
 
 use crate::db::VaultDb;
 use crate::models::{
     CoreError, CoreResult, PlatformSchema, PromptNode, PromptSnippet, PromptSyntax, RecipeFilter,
     StyleRecipe, TargetSyntax, WebDavConfig,
 };
-use crate::prompt_ast::{nodes_to_editable_raw, parse_raw_to_nodes, render_for_copy, ungroup_snippet_node};
+use crate::prompt_ast::{nodes_to_editable_raw, parse_raw_to_nodes, ungroup_snippet_node};
+use crate::semantic::PromptSide;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::ffi::{CStr, CString};
@@ -81,9 +89,113 @@ pub enum CoreRequest {
     InspectFile {
         file_path: String,
     },
+    GetVisualFeatures {
+        vault_dir: String,
+        sha256: String,
+    },
+    GetRecipeVisualFeatures {
+        vault_dir: String,
+        recipe_id: String,
+    },
+    VisualSearch {
+        vault_dir: String,
+        mode: String,
+        #[serde(default)]
+        source_recipe_id: Option<String>,
+        #[serde(default)]
+        source_sha256: Option<String>,
+        #[serde(default)]
+        file_path: Option<String>,
+        #[serde(default)]
+        data_b64: Option<String>,
+        #[serde(default)]
+        mood: Option<String>,
+        #[serde(default)]
+        target_hex: Option<String>,
+        #[serde(default)]
+        platform: Option<String>,
+        #[serde(default)]
+        schema_id: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    ListArtistGraph {
+        vault_dir: String,
+        #[serde(default)]
+        platform: Option<String>,
+        #[serde(default)]
+        schema_id: Option<String>,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    ArtistNeighbors {
+        vault_dir: String,
+        artist_key: String,
+        #[serde(default)]
+        platform: Option<String>,
+        #[serde(default)]
+        schema_id: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    SnippetImpact {
+        vault_dir: String,
+        snippet_id: String,
+    },
+    SaveDerivedRecipe {
+        vault_dir: String,
+        recipe: StyleRecipe,
+        operation: String,
+        parents: Vec<graph::DerivationParent>,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    GetRecipeLineage {
+        vault_dir: String,
+        recipe_id: String,
+    },
+    ArchaeologyScan {
+        vault_dir: String,
+        paths: Vec<String>,
+        #[serde(default)]
+        max_files: Option<usize>,
+    },
+    RebuildDerivedIndexes {
+        vault_dir: String,
+    },
     ParseRawToNodes {
         vault_dir: String,
         raw: String,
+    },
+    AnalyzePrompt {
+        vault_dir: String,
+        nodes: Vec<PromptNode>,
+        schema_id: String,
+        side: PromptSide,
+    },
+    LintRecipe {
+        vault_dir: String,
+        recipe: StyleRecipe,
+    },
+    BlendPreview {
+        vault_dir: String,
+        spec: alchemy::BlendRequest,
+    },
+    DiffRecipes {
+        vault_dir: String,
+        recipe_a_id: String,
+        recipe_b_id: String,
+    },
+    SweepPreview {
+        vault_dir: String,
+        base_recipe_id: String,
+        mode: sweep::SweepMode,
+        #[serde(default)]
+        target_syntax: Option<TargetSyntax>,
+        #[serde(default)]
+        max_variants: Option<usize>,
     },
     NodesToRaw {
         nodes: Vec<PromptNode>,
@@ -240,6 +352,125 @@ pub fn dispatch_request(req: CoreRequest) -> CoreResult<Value> {
             db.upsert_image_asset(&asset)?;
             Ok(serde_json::to_value(asset)?)
         }
+        CoreRequest::GetVisualFeatures { vault_dir, sha256 } => {
+            let db = VaultDb::open(Path::new(&vault_dir))?;
+            Ok(serde_json::to_value(db.get_visual_features(&sha256)?)?)
+        }
+        CoreRequest::GetRecipeVisualFeatures {
+            vault_dir,
+            recipe_id,
+        } => {
+            let db = VaultDb::open(Path::new(&vault_dir))?;
+            Ok(serde_json::to_value(
+                db.get_recipe_visual_features(&recipe_id)?,
+            )?)
+        }
+        CoreRequest::VisualSearch {
+            vault_dir,
+            mode,
+            source_recipe_id,
+            source_sha256,
+            file_path,
+            data_b64,
+            mood,
+            target_hex,
+            platform,
+            schema_id,
+            limit,
+        } => {
+            let db = VaultDb::open(Path::new(&vault_dir))?;
+            let query = visual::VisualQuery {
+                mode: &mode,
+                source_recipe_id: source_recipe_id.as_deref(),
+                source_sha256: source_sha256.as_deref(),
+                file_path: file_path.as_deref(),
+                data_b64: data_b64.as_deref(),
+                mood: mood.as_deref(),
+                target_hex: target_hex.as_deref(),
+                platform: platform.as_deref(),
+                schema_id: schema_id.as_deref(),
+                limit,
+            };
+            Ok(serde_json::to_value(visual::visual_search(&db, query)?)?)
+        }
+        CoreRequest::ListArtistGraph {
+            vault_dir,
+            platform,
+            schema_id,
+            query,
+            limit,
+        } => {
+            let db = VaultDb::open(Path::new(&vault_dir))?;
+            Ok(serde_json::to_value(graph::list_artist_graph(
+                &db,
+                platform.as_deref(),
+                schema_id.as_deref(),
+                query.as_deref(),
+                limit,
+            )?)?)
+        }
+        CoreRequest::ArtistNeighbors {
+            vault_dir,
+            artist_key,
+            platform,
+            schema_id,
+            limit,
+        } => {
+            let db = VaultDb::open(Path::new(&vault_dir))?;
+            Ok(serde_json::to_value(graph::artist_neighbors(
+                &db,
+                &artist_key,
+                platform.as_deref(),
+                schema_id.as_deref(),
+                limit,
+            )?)?)
+        }
+        CoreRequest::SnippetImpact {
+            vault_dir,
+            snippet_id,
+        } => {
+            let db = VaultDb::open(Path::new(&vault_dir))?;
+            Ok(serde_json::to_value(graph::snippet_impact(
+                &db,
+                &snippet_id,
+            )?)?)
+        }
+        CoreRequest::SaveDerivedRecipe {
+            vault_dir,
+            recipe,
+            operation,
+            parents,
+            note,
+        } => {
+            let db = VaultDb::open(Path::new(&vault_dir))?;
+            Ok(serde_json::to_value(
+                db.save_derived_recipe(recipe, &operation, parents, note)?,
+            )?)
+        }
+        CoreRequest::GetRecipeLineage {
+            vault_dir,
+            recipe_id,
+        } => {
+            let db = VaultDb::open(Path::new(&vault_dir))?;
+            Ok(serde_json::to_value(graph::get_recipe_lineage(
+                &db, &recipe_id,
+            )?)?)
+        }
+        CoreRequest::ArchaeologyScan {
+            vault_dir,
+            paths,
+            max_files,
+        } => {
+            let db = VaultDb::open(Path::new(&vault_dir))?;
+            Ok(serde_json::to_value(archaeology::scan(
+                &db, &paths, max_files,
+            )?)?)
+        }
+        CoreRequest::RebuildDerivedIndexes { vault_dir } => {
+            let db = VaultDb::open(Path::new(&vault_dir))?;
+            let (indexed_recipes, indexed_images) = db.rebuild_derived_indexes()?;
+            Ok(json!({ "indexed_recipes":indexed_recipes, "indexed_images":indexed_images }))
+        }
         CoreRequest::InspectFile { file_path } => {
             let bytes = std::fs::read(Path::new(&file_path))?;
             let res = inspector::inspect_media_or_json(&bytes, &file_path)?;
@@ -247,11 +478,60 @@ pub fn dispatch_request(req: CoreRequest) -> CoreResult<Value> {
         }
         CoreRequest::ParseRawToNodes { vault_dir, raw } => {
             let db = VaultDb::open(Path::new(&vault_dir))?;
-            let nodes = parse_raw_to_nodes(&raw, &|q| db.lookup_snippet_meta(q));
+            let nodes = parse_raw_to_nodes(&raw, &|q| db.lookup_snippet_meta(q))?;
             Ok(serde_json::to_value(nodes)?)
         }
+        CoreRequest::AnalyzePrompt {
+            vault_dir,
+            nodes,
+            schema_id: _,
+            side,
+        } => {
+            let db = VaultDb::open(Path::new(&vault_dir))?;
+            let mut known = semantic::collect_vault_known_artists(&db)?;
+            semantic::collect_explicit(&nodes, &mut known);
+            Ok(serde_json::to_value(semantic::resolve_nodes(
+                &db, &nodes, side, &known,
+            )?)?)
+        }
+        CoreRequest::LintRecipe { vault_dir, recipe } => {
+            let db = VaultDb::open(Path::new(&vault_dir))?;
+            Ok(serde_json::to_value(lint::lint_recipe(&db, &recipe)?)?)
+        }
+        CoreRequest::BlendPreview { vault_dir, spec } => {
+            let db = VaultDb::open(Path::new(&vault_dir))?;
+            Ok(serde_json::to_value(alchemy::blend_preview(&db, &spec)?)?)
+        }
+        CoreRequest::DiffRecipes {
+            vault_dir,
+            recipe_a_id,
+            recipe_b_id,
+        } => {
+            let db = VaultDb::open(Path::new(&vault_dir))?;
+            Ok(serde_json::to_value(alchemy::diff_recipes(
+                &db,
+                &recipe_a_id,
+                &recipe_b_id,
+            )?)?)
+        }
+        CoreRequest::SweepPreview {
+            vault_dir,
+            base_recipe_id,
+            mode,
+            target_syntax,
+            max_variants,
+        } => {
+            let db = VaultDb::open(Path::new(&vault_dir))?;
+            Ok(serde_json::to_value(sweep::sweep_preview(
+                &db,
+                &base_recipe_id,
+                &mode,
+                target_syntax,
+                max_variants,
+            )?)?)
+        }
         CoreRequest::NodesToRaw { nodes, syntax } => {
-            let s = nodes_to_editable_raw(&nodes, syntax);
+            let s = nodes_to_editable_raw(&nodes, syntax)?;
             Ok(json!({ "raw": s }))
         }
         CoreRequest::RenderCopyNodes {
@@ -261,9 +541,7 @@ pub fn dispatch_request(req: CoreRequest) -> CoreResult<Value> {
             target_syntax,
         } => {
             let db = VaultDb::open(Path::new(&vault_dir))?;
-            let out = render_for_copy(&nodes, model_syntax, target_syntax, &|sid| {
-                db.resolve_snippet_nodes(sid)
-            });
+            let out = db.render_copy_nodes(&nodes, model_syntax, target_syntax)?;
             Ok(json!({ "text": out }))
         }
         CoreRequest::RenderRecipePrompt {
@@ -282,9 +560,12 @@ pub fn dispatch_request(req: CoreRequest) -> CoreResult<Value> {
             node_id,
         } => {
             let db = VaultDb::open(Path::new(&vault_dir))?;
-            let out = ungroup_snippet_node(&nodes, &node_id, &|sid| {
-                db.resolve_snippet_nodes(sid)
-            });
+            let out = ungroup_snippet_node(
+                &nodes,
+                &node_id,
+                &|sid| db.resolve_snippet_nodes(sid),
+                &|q| db.lookup_snippet_meta(q),
+            )?;
             Ok(serde_json::to_value(out)?)
         }
         CoreRequest::ExportSlpack {
@@ -370,9 +651,7 @@ fn to_c_string_ptr(s: String) -> *mut c_char {
 #[no_mangle]
 pub unsafe extern "C" fn styleloom_invoke_json(request_ptr: *const c_char) -> *mut c_char {
     if request_ptr.is_null() {
-        return to_c_string_ptr(
-            "{\"ok\":false,\"error\":\"Null request pointer\"}".to_string(),
-        );
+        return to_c_string_ptr("{\"ok\":false,\"error\":\"Null request pointer\"}".to_string());
     }
     let c_str = CStr::from_ptr(request_ptr);
     let req_str = match c_str.to_str() {
@@ -398,9 +677,7 @@ pub unsafe extern "C" fn styleloom_inspect_bytes(
         CStr::from_ptr(hint_ptr).to_str().unwrap_or("")
     };
     if bytes_ptr.is_null() || len == 0 {
-        return to_c_string_ptr(
-            "{\"ok\":false,\"error\":\"Empty bytes buffer\"}".to_string(),
-        );
+        return to_c_string_ptr("{\"ok\":false,\"error\":\"Empty bytes buffer\"}".to_string());
     }
     let slice = std::slice::from_raw_parts(bytes_ptr, len);
     let resp = match std::panic::catch_unwind(|| inspector::inspect_media_or_json(slice, hint)) {

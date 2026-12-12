@@ -1,19 +1,33 @@
 use crate::builtin_schemas::builtin_schemas;
+use crate::graph::{self, DerivationParent, DerivedRecipe};
 use crate::models::{
     CoreError, CoreResult, ImageAsset, ParamFieldType, PlatformSchema, PromptNode, PromptSnippet,
-    PromptSyntax, RecipeFilter, StyleRecipe, TargetSyntax,
+    PromptSyntax, RecipeFilter, StyleRecipe, SyncSnapshot, TargetSyntax,
 };
-use crate::prompt_ast::{nodes_to_editable_raw, parse_raw_to_nodes, render_for_copy};
+use crate::prompt_ast::{
+    nodes_to_editable_raw, parse_raw_to_nodes, render_for_copy, validate_weights,
+};
+use crate::semantic::{self, PromptSide};
+use crate::visual::{extract_visual_dna_from_bytes, VisualDna, ALGORITHM_VERSION};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
 
 pub struct VaultDb {
     pub vault_dir: PathBuf,
-    conn: Connection,
+    pub(crate) conn: Connection,
+}
+
+pub(crate) fn next_version(previous: Option<i64>, proposed: i64) -> CoreResult<i64> {
+    match previous {
+        Some(old) if old >= proposed => old
+            .checked_add(1)
+            .ok_or_else(|| CoreError::InvalidInput("记录版本已达到上限".into())),
+        _ => Ok(proposed),
+    }
 }
 
 impl VaultDb {
@@ -111,12 +125,52 @@ impl VaultDb {
                 key TEXT PRIMARY KEY,
                 value_json TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS image_features (
+                sha256 TEXT PRIMARY KEY,
+                algorithm_version INTEGER NOT NULL,
+                feature_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS recipe_images (
+                recipe_id TEXT NOT NULL, sha256 TEXT NOT NULL,
+                PRIMARY KEY (recipe_id, sha256)
+            );
+            CREATE INDEX IF NOT EXISTS images_by_sha ON recipe_images(sha256);
+            CREATE TABLE IF NOT EXISTS recipe_artists (
+                recipe_id TEXT NOT NULL, artist_key TEXT NOT NULL,
+                display_name TEXT NOT NULL, effective_weight REAL NOT NULL,
+                PRIMARY KEY (recipe_id, artist_key)
+            );
+            CREATE INDEX IF NOT EXISTS recipes_by_artist ON recipe_artists(artist_key);
+            CREATE TABLE IF NOT EXISTS recipe_dependencies (
+                recipe_id TEXT NOT NULL, snippet_id TEXT NOT NULL,
+                PRIMARY KEY (recipe_id, snippet_id)
+            );
+            CREATE INDEX IF NOT EXISTS recipes_by_snippet ON recipe_dependencies(snippet_id);
+            -- Distinguish genuinely empty projections from missing or partial rows.
+            CREATE TABLE IF NOT EXISTS recipe_index_state (
+                recipe_id TEXT PRIMARY KEY,
+                artist_count INTEGER NOT NULL,
+                dependency_count INTEGER NOT NULL,
+                image_count INTEGER NOT NULL,
+                term_keys_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS derivation_events (
+                event_id TEXT PRIMARY KEY,
+                child_id TEXT NOT NULL UNIQUE,
+                child_revision TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                parents_json TEXT NOT NULL,
+                note TEXT,
+                created_at INTEGER NOT NULL
+            );
             ",
         )?;
         Ok(())
     }
 
     fn seed_builtin_schemas(&self) -> CoreResult<()> {
+        let transaction = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         for schema in builtin_schemas() {
             let needs_refresh: Option<bool> = self
                 .conn
@@ -127,21 +181,31 @@ impl VaultDb {
                 )
                 .optional()?;
             match needs_refresh {
-                None => self.upsert_schema_raw(&schema)?,
+                None => self.write_schema(&schema)?,
                 Some(true) => {
                     self.conn.execute(
                         "UPDATE schemas SET fields_json = ?3, updated_at = ?2
                          WHERE id = ?1 AND is_builtin AND NOT deleted AND updated_at < ?2",
-                        params![schema.id, schema.updated_at, serde_json::to_string(&schema.fields)?],
+                        params![
+                            schema.id,
+                            schema.updated_at,
+                            serde_json::to_string(&schema.fields)?
+                        ],
                     )?;
                 }
                 Some(false) => (),
             }
         }
+        transaction.commit()?;
         Ok(())
     }
 
     pub fn upsert_schema_raw(&self, schema: &PlatformSchema) -> CoreResult<()> {
+        self.save_schema_version(schema.clone(), schema.updated_at)?;
+        Ok(())
+    }
+
+    fn write_schema(&self, schema: &PlatformSchema) -> CoreResult<()> {
         let fields_json = serde_json::to_string(&schema.fields)?;
         self.conn.execute(
             "
@@ -174,19 +238,28 @@ impl VaultDb {
         if schema.id.trim().is_empty() {
             schema.id = format!("custom_{}", Uuid::new_v4().simple());
         }
-        let previous = self
-            .get_schema(&schema.id)?
-            .map(|s| s.updated_at)
-            .unwrap_or(0);
-        schema.updated_at = Utc::now().timestamp_millis().max(previous + 1);
-        self.upsert_schema_raw(&schema)?;
+        self.save_schema_version(schema, Utc::now().timestamp_millis())
+    }
+
+    fn save_schema_version(
+        &self,
+        mut schema: PlatformSchema,
+        proposed: i64,
+    ) -> CoreResult<PlatformSchema> {
+        let transaction = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        schema.updated_at =
+            next_version(self.get_schema(&schema.id)?.map(|s| s.updated_at), proposed)?;
+        self.write_schema(&schema)?;
+        transaction.commit()?;
         Ok(schema)
     }
 
     pub fn delete_schema(&self, id: &str) -> CoreResult<()> {
-        let now = Utc::now()
-            .timestamp_millis()
-            .max(self.get_schema(id)?.map(|s| s.updated_at + 1).unwrap_or(0));
+        let transaction = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let now = next_version(
+            self.get_schema(id)?.map(|s| s.updated_at),
+            Utc::now().timestamp_millis(),
+        )?;
         let used: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM recipes WHERE schema_id = ?1 AND deleted = 0)",
             params![id],
@@ -201,6 +274,7 @@ impl VaultDb {
             "UPDATE schemas SET deleted = 1, updated_at = ?2 WHERE id = ?1 AND is_builtin = 0",
             params![id, now],
         )?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -261,7 +335,7 @@ impl VaultDb {
     pub fn lookup_snippet_meta(&self, id_or_name: &str) -> Option<(String, String, String)> {
         self.conn
             .query_row(
-                "SELECT id, name, raw_text FROM snippets WHERE id = ?1 OR (deleted = 0 AND lower(name) = lower(?1)) ORDER BY (id = ?1) DESC LIMIT 1",
+                "SELECT id, name, raw_text FROM snippets WHERE id = ?1 OR (deleted = 0 AND lower(name) = lower(?1)) ORDER BY (id = ?1) DESC, id LIMIT 1",
                 params![id_or_name],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
             )
@@ -288,6 +362,39 @@ impl VaultDb {
     }
 
     pub fn upsert_snippet_raw(&self, snippet: &PromptSnippet) -> CoreResult<()> {
+        let transaction = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        self.save_snippet_version(&mut snippet.clone(), snippet.updated_at)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn save_snippet_version(&self, snippet: &mut PromptSnippet, proposed: i64) -> CoreResult<()> {
+        let known = semantic::collect_vault_known_artists(self)?;
+        snippet.updated_at = next_version(
+            self.get_snippet(&snippet.id)?.map(|s| s.updated_at),
+            proposed,
+        )?;
+        self.write_snippet(snippet)?;
+        self.validate_snippet_expansion(snippet)?;
+        self.refresh_changed(&known, None, Some(&snippet.id))
+    }
+
+    fn validate_snippet_expansion(&self, snippet: &PromptSnippet) -> CoreResult<()> {
+        if !snippet.deleted {
+            let parsed;
+            let nodes = if snippet.nodes.is_empty() {
+                parsed = parse_raw_to_nodes(&snippet.raw_text, &|q| self.lookup_snippet_meta(q))?;
+                &parsed
+            } else {
+                &snippet.nodes
+            };
+            semantic::resolve_nodes(self, nodes, PromptSide::Positive, &HashSet::new())?;
+        }
+        Ok(())
+    }
+
+    fn write_snippet(&self, snippet: &PromptSnippet) -> CoreResult<()> {
+        validate_weights(&snippet.nodes)?;
         self.conn.execute(
             "
             INSERT INTO snippets (id, name, categories_json, model_hint, nodes_json, raw_text, note, updated_at, deleted)
@@ -318,31 +425,34 @@ impl VaultDb {
     }
 
     pub fn save_snippet(&self, mut snippet: PromptSnippet) -> CoreResult<PromptSnippet> {
+        let transaction = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         if snippet.id.trim().is_empty() {
             snippet.id = Uuid::new_v4().to_string();
         }
         if snippet.nodes.is_empty() && !snippet.raw_text.trim().is_empty() {
-            snippet.nodes = parse_raw_to_nodes(&snippet.raw_text, &|q| self.lookup_snippet_meta(q));
+            snippet.nodes =
+                parse_raw_to_nodes(&snippet.raw_text, &|q| self.lookup_snippet_meta(q))?;
         } else if !snippet.nodes.is_empty() {
-            snippet.raw_text = nodes_to_editable_raw(&snippet.nodes, PromptSyntax::SdParens);
+            snippet.raw_text = nodes_to_editable_raw(&snippet.nodes, PromptSyntax::SdParens)?;
         }
-        let previous = self
-            .get_snippet(&snippet.id)?
-            .map(|s| s.updated_at)
-            .unwrap_or(0);
-        snippet.updated_at = Utc::now().timestamp_millis().max(previous + 1);
-        self.upsert_snippet_raw(&snippet)?;
+        self.save_snippet_version(&mut snippet, Utc::now().timestamp_millis())?;
+        transaction.commit()?;
         Ok(snippet)
     }
 
     pub fn delete_snippet(&self, id: &str) -> CoreResult<()> {
-        let now = Utc::now()
-            .timestamp_millis()
-            .max(self.get_snippet(id)?.map(|s| s.updated_at + 1).unwrap_or(0));
+        let transaction = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let known = semantic::collect_vault_known_artists(self)?;
+        let now = next_version(
+            self.get_snippet(id)?.map(|s| s.updated_at),
+            Utc::now().timestamp_millis(),
+        )?;
         self.conn.execute(
-            "UPDATE snippets SET deleted = 1, updated_at = ?2 WHERE id = ?1",
+            "UPDATE snippets SET deleted=1, updated_at=?2 WHERE id=?1",
             params![id, now],
         )?;
+        self.refresh_changed(&known, None, Some(id))?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -504,32 +614,26 @@ impl VaultDb {
     }
 
     pub fn upsert_recipe_raw(&self, recipe: &StyleRecipe) -> CoreResult<()> {
-        let transaction = self.conn.unchecked_transaction()?;
-        self.write_recipe(recipe)?;
-        transaction.commit()?;
-        Ok(())
-    }
-
-    pub(crate) fn apply_synced_recipes(
-        &self,
-        previous: &HashMap<String, StyleRecipe>,
-        merged: &HashMap<String, StyleRecipe>,
-    ) -> CoreResult<()> {
         let transaction = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        for (id, recipe) in merged {
-            let old = previous.get(id);
-            if self.get_recipe(id)?.as_ref() != old {
-                return Err(CoreError::Sync("同步期间卡片有更新，请重新同步".into()));
-            }
-            if Some(recipe) != old {
-                self.write_recipe(recipe)?;
-            }
-        }
+        let mut recipe = recipe.clone();
+        recipe.updated_at = next_version(
+            self.get_recipe(&recipe.id)?.map(|r| r.updated_at),
+            recipe.updated_at,
+        )?;
+        self.write_recipe(&recipe)?;
         transaction.commit()?;
         Ok(())
     }
 
-    fn write_recipe(&self, recipe: &StyleRecipe) -> CoreResult<()> {
+    pub(crate) fn write_recipe(&self, recipe: &StyleRecipe) -> CoreResult<()> {
+        let known = semantic::collect_vault_known_artists(self)?;
+        self.store_recipe(recipe)?;
+        self.refresh_changed(&known, Some(&recipe.id), None)
+    }
+
+    fn store_recipe(&self, recipe: &StyleRecipe) -> CoreResult<()> {
+        validate_weights(&recipe.positive_nodes)?;
+        validate_weights(&recipe.negative_nodes)?;
         self.conn.execute(
             "
             INSERT INTO recipes (
@@ -580,7 +684,7 @@ impl VaultDb {
         self.refresh_recipe_fts(recipe)
     }
 
-    pub fn save_recipe(&self, mut recipe: StyleRecipe) -> CoreResult<StyleRecipe> {
+    fn prepare_recipe(&self, mut recipe: StyleRecipe) -> CoreResult<StyleRecipe> {
         let now = Utc::now().timestamp();
         if recipe.id.trim().is_empty() {
             recipe.id = Uuid::new_v4().to_string();
@@ -588,11 +692,10 @@ impl VaultDb {
         } else if recipe.created_at == 0 {
             recipe.created_at = now;
         }
-        let previous = self
-            .get_recipe(&recipe.id)?
-            .map(|r| r.updated_at)
-            .unwrap_or(0);
-        recipe.updated_at = Utc::now().timestamp_millis().max(previous + 1);
+        recipe.updated_at = next_version(
+            self.get_recipe(&recipe.id)?.map(|r| r.updated_at),
+            Utc::now().timestamp_millis(),
+        )?;
 
         let syntax = self
             .get_schema(&recipe.schema_id)?
@@ -601,32 +704,44 @@ impl VaultDb {
 
         if recipe.positive_nodes.is_empty() && !recipe.positive_raw.trim().is_empty() {
             recipe.positive_nodes =
-                parse_raw_to_nodes(&recipe.positive_raw, &|q| self.lookup_snippet_meta(q));
+                parse_raw_to_nodes(&recipe.positive_raw, &|q| self.lookup_snippet_meta(q))?;
         } else if !recipe.positive_nodes.is_empty() {
-            recipe.positive_raw = nodes_to_editable_raw(&recipe.positive_nodes, syntax);
+            recipe.positive_raw = nodes_to_editable_raw(&recipe.positive_nodes, syntax)?;
         }
 
         if recipe.negative_nodes.is_empty() && !recipe.negative_raw.trim().is_empty() {
             recipe.negative_nodes =
-                parse_raw_to_nodes(&recipe.negative_raw, &|q| self.lookup_snippet_meta(q));
+                parse_raw_to_nodes(&recipe.negative_raw, &|q| self.lookup_snippet_meta(q))?;
         } else if !recipe.negative_nodes.is_empty() {
-            recipe.negative_raw = nodes_to_editable_raw(&recipe.negative_nodes, syntax);
+            recipe.negative_raw = nodes_to_editable_raw(&recipe.negative_nodes, syntax)?;
         }
 
-        self.upsert_recipe_raw(&recipe)?;
+        Ok(recipe)
+    }
+
+    pub fn save_recipe(&self, recipe: StyleRecipe) -> CoreResult<StyleRecipe> {
+        let transaction = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let recipe = self.prepare_recipe(recipe)?;
+        self.write_recipe(&recipe)?;
+        transaction.commit()?;
         Ok(recipe)
     }
 
     pub fn delete_recipe(&self, id: &str) -> CoreResult<()> {
-        let now = Utc::now()
-            .timestamp_millis()
-            .max(self.get_recipe(id)?.map(|r| r.updated_at + 1).unwrap_or(0));
+        let transaction = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let known = semantic::collect_vault_known_artists(self)?;
+        let now = next_version(
+            self.get_recipe(id)?.map(|r| r.updated_at),
+            Utc::now().timestamp_millis(),
+        )?;
         self.conn.execute(
-            "UPDATE recipes SET deleted = 1, updated_at = ?2 WHERE id = ?1",
+            "UPDATE recipes SET deleted=1, updated_at=?2 WHERE id=?1",
             params![id, now],
         )?;
         self.conn
-            .execute("DELETE FROM recipes_fts WHERE id = ?1", params![id])?;
+            .execute("DELETE FROM recipes_fts WHERE id=?1", [id])?;
+        self.refresh_changed(&known, Some(id), None)?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -792,30 +907,34 @@ impl VaultDb {
             .map(|s| s.default_syntax)
             .unwrap_or(PromptSyntax::SdParens);
 
-        let nodes = if side == "negative" {
-            &recipe.negative_nodes
+        let side = if side == "negative" {
+            PromptSide::Negative
         } else {
-            &recipe.positive_nodes
+            PromptSide::Positive
         };
-
-        Ok(render_for_copy(nodes, model_syntax, target, &|sid| {
-            self.resolve_snippet_nodes(sid)
-        }))
+        let nodes = semantic::recipe_nodes(self, &recipe, side)?;
+        self.render_copy_nodes(&nodes, model_syntax, target)
     }
 
-    pub fn clone_recipe_to_schema(
+    pub(crate) fn render_copy_nodes(
         &self,
-        source_id: &str,
-        target_schema_id: &str,
-        new_title: Option<String>,
-    ) -> CoreResult<StyleRecipe> {
-        let src = self
-            .get_recipe(source_id)?
-            .ok_or_else(|| CoreError::NotFound(format!("Recipe {source_id}")))?;
-        let target_schema = self
-            .get_schema(target_schema_id)?
-            .ok_or_else(|| CoreError::NotFound(format!("Schema {target_schema_id}")))?;
+        nodes: &[PromptNode],
+        model_syntax: PromptSyntax,
+        target: TargetSyntax,
+    ) -> CoreResult<String> {
+        render_for_copy(
+            nodes,
+            model_syntax,
+            target,
+            &|id| self.resolve_snippet_nodes(id),
+            &|q| self.lookup_snippet_meta(q),
+        )
+    }
 
+    pub(crate) fn params_for_schema(
+        src: &StyleRecipe,
+        target_schema: &PlatformSchema,
+    ) -> serde_json::Map<String, serde_json::Value> {
         let mut new_params = serde_json::Map::new();
         for f in &target_schema.fields {
             if f.field_type == ParamFieldType::Select
@@ -846,15 +965,33 @@ impl VaultDb {
             }
         }
 
+        new_params
+    }
+
+    pub fn clone_recipe_to_schema(
+        &self,
+        source_id: &str,
+        target_schema_id: &str,
+        new_title: Option<String>,
+    ) -> CoreResult<StyleRecipe> {
+        let transaction = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let src = self
+            .get_recipe(source_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("Recipe {source_id}")))?;
+        let target_schema = self
+            .get_schema(target_schema_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("Schema {target_schema_id}")))?;
+
+        let new_params = Self::params_for_schema(&src, &target_schema);
         let cloned = StyleRecipe {
             id: String::new(),
             title: new_title
                 .unwrap_or_else(|| format!("{} ({})", src.title, target_schema.model_name)),
             schema_id: target_schema.id,
             positive_nodes: src.positive_nodes.clone(),
-            positive_raw: nodes_to_editable_raw(&src.positive_nodes, target_schema.default_syntax),
+            positive_raw: nodes_to_editable_raw(&src.positive_nodes, target_schema.default_syntax)?,
             negative_nodes: src.negative_nodes.clone(),
-            negative_raw: nodes_to_editable_raw(&src.negative_nodes, target_schema.default_syntax),
+            negative_raw: nodes_to_editable_raw(&src.negative_nodes, target_schema.default_syntax)?,
             params: new_params,
             tags: src.tags,
             source_url: src.source_url,
@@ -866,7 +1003,40 @@ impl VaultDb {
             updated_at: 0,
             deleted: false,
         };
-        self.save_recipe(cloned)
+        let parent = DerivationParent {
+            recipe_id: source_id.into(),
+            revision: None,
+            ratio: None,
+        };
+        let result = graph::insert_derived(
+            self,
+            self.prepare_recipe(cloned)?,
+            "clone_to_schema",
+            vec![parent],
+            None,
+        )?;
+        transaction.commit()?;
+        Ok(result.recipe)
+    }
+
+    pub fn save_derived_recipe(
+        &self,
+        recipe: StyleRecipe,
+        operation: &str,
+        parents: Vec<DerivationParent>,
+        note: Option<String>,
+    ) -> CoreResult<DerivedRecipe> {
+        if !matches!(
+            operation,
+            "blend" | "ablation" | "sweep" | "archaeology" | "manual_fork"
+        ) {
+            return Err(CoreError::InvalidInput("未知派生操作".into()));
+        }
+        let transaction = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let result =
+            graph::insert_derived(self, self.prepare_recipe(recipe)?, operation, parents, note)?;
+        transaction.commit()?;
+        Ok(result)
     }
 
     pub fn set_setting(&self, key: &str, val: &serde_json::Value) -> CoreResult<()> {
@@ -891,5 +1061,279 @@ impl VaultDb {
             Some(s) => Ok(Some(serde_json::from_str(&s)?)),
             None => Ok(None),
         }
+    }
+}
+
+// These tables are local projections. None of their maintenance paths save a
+// recipe, touch its sync clock, or write to the synchronized snapshot.
+impl VaultDb {
+    fn clear_recipe_indexes(&self, id: &str) -> CoreResult<()> {
+        self.conn
+            .execute("DELETE FROM recipe_index_state WHERE recipe_id=?1", [id])?;
+        self.conn
+            .execute("DELETE FROM recipe_artists WHERE recipe_id=?1", [id])?;
+        self.conn
+            .execute("DELETE FROM recipe_dependencies WHERE recipe_id=?1", [id])?;
+        self.conn
+            .execute("DELETE FROM recipe_images WHERE recipe_id=?1", [id])?;
+        Ok(())
+    }
+
+    fn index_recipe(&self, recipe: &StyleRecipe, known: &HashSet<String>) -> CoreResult<()> {
+        let positive = semantic::resolve_recipe_side(self, recipe, PromptSide::Positive, known)?;
+        let negative = semantic::resolve_recipe_side(self, recipe, PromptSide::Negative, known)?;
+        let weights = semantic::artist_weights(&positive.terms)?;
+        let mut insert_artist = self.conn.prepare(
+            "INSERT INTO recipe_artists(recipe_id,artist_key,display_name,effective_weight) VALUES(?1,?2,?3,?4)")?;
+        let mut seen = HashSet::new();
+        for term in positive.terms.iter().filter(|t| t.is_active_artist()) {
+            if seen.insert(&term.canonical) {
+                insert_artist.execute(params![
+                    recipe.id,
+                    term.canonical,
+                    term.display_name,
+                    weights[&term.canonical]
+                ])?;
+            }
+        }
+        let mut dependency_count = 0;
+        for id in positive.dependencies.iter().chain(&negative.dependencies) {
+            dependency_count += self.conn.execute(
+                "INSERT OR IGNORE INTO recipe_dependencies(recipe_id,snippet_id) VALUES(?1,?2)",
+                params![recipe.id, id],
+            )?;
+        }
+        let mut image_count = 0;
+        for image in &recipe.images {
+            image_count += self.conn.execute(
+                "INSERT OR IGNORE INTO recipe_images(recipe_id,sha256) VALUES(?1,?2)",
+                params![recipe.id, image.sha256],
+            )?;
+        }
+        let term_keys: std::collections::BTreeSet<_> = positive
+            .terms
+            .iter()
+            .filter(|t| t.enabled && t.weight > 0.0)
+            .map(|t| &t.canonical)
+            .collect();
+        self.conn.execute(
+            "INSERT INTO recipe_index_state(recipe_id,artist_count,dependency_count,image_count,term_keys_json)
+             VALUES(?1,?2,?3,?4,?5)",
+            params![recipe.id, weights.len(), dependency_count, image_count, serde_json::to_string(&term_keys)?],
+        )?;
+        Ok(())
+    }
+
+    fn refresh_changed(
+        &self,
+        previous: &HashSet<String>,
+        recipe: Option<&str>,
+        snippet: Option<&str>,
+    ) -> CoreResult<()> {
+        let known = semantic::collect_vault_known_artists(self)?;
+        let mut ids: HashSet<String> = recipe.into_iter().map(str::to_owned).collect();
+        // A newly explicit artist can turn a bare token in an unrelated card
+        // into an artist. Removing the last explicit spelling does the reverse.
+        if previous != &known {
+            let keys: Vec<_> = previous.symmetric_difference(&known).collect();
+            let mut stmt = self.conn.prepare(
+                "SELECT DISTINCT s.recipe_id FROM recipe_index_state s, json_each(s.term_keys_json) term
+                 WHERE term.value IN (SELECT value FROM json_each(?1))")?;
+            for row in stmt.query_map([serde_json::to_string(&keys)?], |r| r.get::<_, String>(0))? {
+                ids.insert(row?);
+            }
+        }
+        if let Some(id) = snippet {
+            let mut stmt = self.conn.prepare(
+                "SELECT recipe_id FROM recipe_dependencies WHERE snippet_id=?1
+                 UNION SELECT id FROM recipes WHERE NOT deleted AND (
+                 (positive_nodes_json='[]' AND positive_raw LIKE '%[[preset:%') OR
+                 (negative_nodes_json='[]' AND negative_raw LIKE '%[[preset:%'))",
+            )?;
+            for row in stmt.query_map([id], |r| r.get::<_, String>(0))? {
+                ids.insert(row?);
+            }
+        }
+        self.refresh_ids(ids, &known)
+    }
+
+    fn refresh_ids(
+        &self,
+        ids: impl IntoIterator<Item = String>,
+        known: &HashSet<String>,
+    ) -> CoreResult<()> {
+        for id in ids {
+            self.clear_recipe_indexes(&id)?;
+            if let Some(recipe) = self.get_recipe(&id)?.filter(|r| !r.deleted) {
+                self.index_recipe(&recipe, known)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reindex_recipes(&self) -> CoreResult<usize> {
+        let known = semantic::collect_vault_known_artists(self)?;
+        self.conn.execute_batch(
+            "DELETE FROM recipe_artists; DELETE FROM recipe_dependencies;
+                                 DELETE FROM recipe_images; DELETE FROM recipe_index_state;",
+        )?;
+        let recipes = self.list_recipes(&RecipeFilter::default(), false)?;
+        for recipe in &recipes {
+            self.index_recipe(recipe, &known)?;
+        }
+        Ok(recipes.len())
+    }
+
+    pub(crate) fn ensure_recipe_indexes(&self) -> CoreResult<()> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.id FROM recipes r LEFT JOIN recipe_index_state s ON s.recipe_id=r.id
+             WHERE NOT r.deleted AND (s.recipe_id IS NULL
+               OR s.artist_count != (SELECT count(*) FROM recipe_artists a WHERE a.recipe_id=r.id)
+               OR s.dependency_count != (SELECT count(*) FROM recipe_dependencies d WHERE d.recipe_id=r.id)
+               OR s.image_count != (SELECT count(*) FROM recipe_images i WHERE i.recipe_id=r.id))")?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let transaction = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        self.refresh_ids(ids, &semantic::collect_vault_known_artists(self)?)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    // Run the same expansion and indexing as a fresh import without locking the live vault.
+    pub(crate) fn validate_snapshot_indexes(snapshot: &SyncSnapshot) -> CoreResult<()> {
+        let preview = Self {
+            vault_dir: PathBuf::new(),
+            conn: Connection::open_in_memory()?,
+        };
+        preview.migrate()?;
+        let tx = Transaction::new_unchecked(&preview.conn, TransactionBehavior::Immediate)?;
+        preview.write_newer_records(snapshot)?;
+        tx.rollback()?;
+        Ok(())
+    }
+
+    // The caller owns the immediate transaction for records and derived indexes.
+    pub(crate) fn write_newer_records(
+        &self,
+        snapshot: &SyncSnapshot,
+    ) -> CoreResult<(usize, usize, usize)> {
+        let (mut schema_count, mut recipe_count) = (0, 0);
+        let mut changed_snippets = Vec::new();
+        for schema in &snapshot.schemas {
+            if self
+                .get_schema(&schema.id)?
+                .is_none_or(|old| schema.updated_at > old.updated_at)
+            {
+                self.write_schema(schema)?;
+                schema_count += 1;
+            }
+        }
+        for sn in &snapshot.snippets {
+            if self
+                .get_snippet(&sn.id)?
+                .is_none_or(|s| sn.updated_at > s.updated_at)
+            {
+                self.write_snippet(sn)?;
+                changed_snippets.push(sn);
+            }
+        }
+        for snippet in &changed_snippets {
+            self.validate_snippet_expansion(snippet)?;
+        }
+        for r in &snapshot.recipes {
+            if self
+                .get_recipe(&r.id)?
+                .is_none_or(|old| r.updated_at > old.updated_at)
+            {
+                self.store_recipe(r)?;
+                recipe_count += 1;
+            }
+        }
+        if !changed_snippets.is_empty() || recipe_count > 0 {
+            self.reindex_recipes()?;
+        }
+        Ok((schema_count, changed_snippets.len(), recipe_count))
+    }
+
+    pub fn get_visual_features(&self, sha: &str) -> CoreResult<VisualDna> {
+        let cached: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT feature_json FROM image_features WHERE sha256=?1 AND algorithm_version=?2",
+                params![sha, ALGORITHM_VERSION],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(dna) = cached
+            .and_then(|json| serde_json::from_str::<VisualDna>(&json).ok())
+            .filter(|f| f.algorithm_version == ALGORITHM_VERSION)
+        {
+            return Ok(dna);
+        }
+        let (thumb, blob): (String, String) = self
+            .conn
+            .query_row(
+                "SELECT thumb_rel_path,blob_rel_path FROM image_assets WHERE sha256=?1",
+                [sha],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("图片 {sha}")))?;
+        let path = self.vault_dir.join(thumb);
+        let bytes = std::fs::read(if path.is_file() {
+            path
+        } else {
+            self.vault_dir.join(blob)
+        })?;
+        let dna = extract_visual_dna_from_bytes(&bytes)?;
+        let json = serde_json::to_string(&dna)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO image_features(sha256,algorithm_version,feature_json) VALUES(?1,?2,?3)",
+            params![sha,ALGORITHM_VERSION,json])?;
+        Ok(dna)
+    }
+
+    pub fn get_recipe_visual_features(&self, id: &str) -> CoreResult<Option<VisualDna>> {
+        let recipe = self
+            .get_recipe(id)?
+            .filter(|r| !r.deleted)
+            .ok_or_else(|| CoreError::NotFound(format!("Recipe {id}")))?;
+        recipe
+            .images
+            .first()
+            .map(|img| self.get_visual_features(&img.sha256))
+            .transpose()
+    }
+
+    // A missing or unreadable image must not hide other searchable cards.
+    pub(crate) fn available_visual_features(&self, sha: &str) -> CoreResult<Option<VisualDna>> {
+        match self.get_visual_features(sha) {
+            Ok(dna) => Ok(Some(dna)),
+            Err(
+                CoreError::Parse(_)
+                | CoreError::InvalidInput(_)
+                | CoreError::Io(_)
+                | CoreError::NotFound(_),
+            ) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn rebuild_derived_indexes(&self) -> CoreResult<(usize, usize)> {
+        let transaction = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let indexed_recipes = self.reindex_recipes()?;
+        self.conn.execute("DELETE FROM image_features", [])?;
+        transaction.commit()?;
+        let mut indexed_images = 0;
+        for asset in self.list_image_assets()? {
+            if self.available_visual_features(&asset.sha256)?.is_some() {
+                indexed_images += 1;
+            }
+        }
+        Ok((indexed_recipes, indexed_images))
     }
 }

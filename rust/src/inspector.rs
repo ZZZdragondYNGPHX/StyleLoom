@@ -3,7 +3,7 @@ use flate2::read::GzDecoder;
 use flate2::read::ZlibDecoder;
 use image::{GenericImageView, ImageFormat};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 
 #[derive(Debug, Clone)]
@@ -391,7 +391,7 @@ fn parse_novelai_comment(
     let steps = obj.get("steps").and_then(|v| v.as_i64());
     let cfg = obj.get("scale").and_then(|v| v.as_f64());
     let seed = obj.get("seed").and_then(|v| {
-        v.as_i64()
+        v.as_number()
             .map(|n| n.to_string())
             .or_else(|| v.as_str().map(str::to_string))
     });
@@ -434,13 +434,16 @@ fn parse_novelai_comment(
         extra.push(("Source".to_string(), src.to_string()));
     }
 
-    let model_str = source_tag.map(str::to_string).unwrap_or_else(|| {
-        if has_v4 {
-            "NovelAI Diffusion V4.5/V5".into()
-        } else {
-            "NovelAI Diffusion V3".into()
-        }
-    });
+    let model_str = source_tag
+        .or_else(|| obj.get("model").and_then(Value::as_str))
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if has_v4 {
+                "NovelAI Diffusion V4.5/V5".into()
+            } else {
+                "NovelAI Diffusion V3".into()
+            }
+        });
     let suggested = guess_schema_from_model_name(&model_str, true, has_v4);
 
     Some(InspectionResult {
@@ -470,7 +473,7 @@ fn parse_novelai_comment(
 #[derive(Debug, Clone)]
 struct UnifiedNode {
     class_type: String,
-    inputs: HashMap<String, Value>,
+    inputs: BTreeMap<String, Value>,
 }
 
 fn widget_names_for_type(class_type: &str) -> &'static [&'static str] {
@@ -547,7 +550,7 @@ fn build_comfy_graph(val: &Value) -> Option<HashMap<String, UnifiedNode>> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let mut inputs = HashMap::new();
+            let mut inputs = BTreeMap::new();
 
             let mut linked_names = HashSet::new();
             if let Some(inp_arr) = nobj.get("inputs").and_then(|v| v.as_array()) {
@@ -592,7 +595,7 @@ fn build_comfy_graph(val: &Value) -> Option<HashMap<String, UnifiedNode>> {
                 nobj.get("class_type").and_then(|v| v.as_str()),
                 nobj.get("inputs").and_then(|v| v.as_object()),
             ) {
-                let mut inputs = HashMap::new();
+                let mut inputs = BTreeMap::new();
                 for (k, v) in inps {
                     inputs.insert(k.clone(), v.clone());
                 }
@@ -696,11 +699,20 @@ struct ModelTrace {
     model: Option<String>,
     shift: Option<f64>,
     loras: Vec<InspectedLora>,
+    clip_strengths: Vec<Option<String>>,
+    lora_ids: HashSet<String>,
 }
 
-fn trace_model_chain(
+fn comfy_number(graph: &HashMap<String, UnifiedNode>, value: &Value) -> String {
+    resolve_scalar_f64(graph, value)
+        .map(|number| number.to_string())
+        .unwrap_or_else(|| value.to_string())
+}
+
+fn trace_loader_chain(
     graph: &HashMap<String, UnifiedNode>,
     val: &Value,
+    input: &str,
     visited: &mut HashSet<String>,
     out: &mut ModelTrace,
 ) {
@@ -715,7 +727,7 @@ fn trace_model_chain(
     };
 
     match node.class_type.as_str() {
-        "CheckpointLoaderSimple" | "CheckpointLoader" => {
+        "CheckpointLoaderSimple" | "CheckpointLoader" if input == "model" => {
             if out.model.is_none() {
                 out.model = node
                     .inputs
@@ -723,7 +735,7 @@ fn trace_model_chain(
                     .and_then(|v| resolve_scalar_str(graph, v));
             }
         }
-        "UNETLoader" => {
+        "UNETLoader" if input == "model" => {
             if out.model.is_none() {
                 out.model = node
                     .inputs
@@ -731,21 +743,7 @@ fn trace_model_chain(
                     .and_then(|v| resolve_scalar_str(graph, v));
             }
         }
-        "LoraLoader" | "LoraLoaderModelOnly" => {
-            if let Some(name) = node
-                .inputs
-                .get("lora_name")
-                .and_then(|v| resolve_scalar_str(graph, v))
-            {
-                let weight = node
-                    .inputs
-                    .get("strength_model")
-                    .and_then(|v| resolve_scalar_f64(graph, v))
-                    .unwrap_or(1.0);
-                out.loras.push(InspectedLora { name, weight });
-            }
-        }
-        "ModelSamplingAuraFlow" | "ModelSamplingSD3" | "ModelSamplingFlux" => {
+        "ModelSamplingAuraFlow" | "ModelSamplingSD3" | "ModelSamplingFlux" if input == "model" => {
             if out.shift.is_none() {
                 out.shift = node
                     .inputs
@@ -756,17 +754,46 @@ fn trace_model_chain(
         _ => {}
     }
 
-    if let Some(next_model) = node.inputs.get("model") {
-        trace_model_chain(graph, next_model, visited, out);
+    if let Some(next) = node.inputs.get(input) {
+        trace_loader_chain(graph, next, input, visited, out);
+    }
+    // Follow both inputs of a shared loader, but record it only once, upstream first.
+    if (matches!(
+        node.class_type.as_str(),
+        "LoraLoader" | "LoraLoaderModelOnly"
+    ) || node.inputs.contains_key("strength_clip"))
+        && out.lora_ids.insert(nid)
+    {
+        if let Some(name) = node
+            .inputs
+            .get("lora_name")
+            .and_then(|v| resolve_scalar_str(graph, v))
+        {
+            let weight = if input == "model" {
+                node.inputs
+                    .get("strength_model")
+                    .and_then(|v| resolve_scalar_f64(graph, v))
+                    .unwrap_or(1.0)
+            } else {
+                0.0
+            };
+            out.loras.push(InspectedLora { name, weight });
+            out.clip_strengths.push(
+                node.inputs
+                    .get("strength_clip")
+                    .map(|v| comfy_number(graph, v)),
+            );
+        }
     }
 }
 
-fn trace_conditioning_texts(
-    graph: &HashMap<String, UnifiedNode>,
+fn trace_conditioning_texts<'a>(
+    graph: &'a HashMap<String, UnifiedNode>,
     val: &Value,
     visited: &mut HashSet<String>,
     texts: &mut Vec<String>,
     system_prompts: &mut Vec<String>,
+    clips: &mut Vec<&'a Value>,
 ) {
     let Some(nid) = resolve_linked_id(graph, val) else {
         return;
@@ -777,6 +804,9 @@ fn trace_conditioning_texts(
     let Some(node) = graph.get(&nid) else {
         return;
     };
+    if let Some(clip) = node.inputs.get("clip") {
+        clips.push(clip);
+    }
 
     if node.class_type == "CLIPTextEncodeLumina2" {
         if let Some(sp) = node
@@ -811,9 +841,9 @@ fn trace_conditioning_texts(
         }
     }
 
-    for (_, iv) in &node.inputs {
-        if iv.is_array() {
-            trace_conditioning_texts(graph, iv, visited, texts, system_prompts);
+    for (key, iv) in &node.inputs {
+        if key != "clip" && iv.is_array() {
+            trace_conditioning_texts(graph, iv, visited, texts, system_prompts, clips);
         }
     }
 }
@@ -835,7 +865,10 @@ fn parse_comfy_graph(
         })
         .map(|(id, _)| id.clone())
         .collect();
-    sampler_ids.sort_by_key(|id| id.parse::<i64>().unwrap_or(i64::MAX));
+    sampler_ids.sort_by(|a, b| {
+        let numeric = |id: &str| id.parse::<i64>().unwrap_or(i64::MAX);
+        numeric(a).cmp(&numeric(b)).then_with(|| a.cmp(b))
+    });
 
     if sampler_ids.is_empty() {
         return None;
@@ -845,8 +878,9 @@ fn parse_comfy_graph(
     for sid in sampler_ids {
         let snode = &graph[&sid];
         let mut model_trace = ModelTrace::default();
+        let mut clips = Vec::new();
         if let Some(mval) = snode.inputs.get("model") {
-            trace_model_chain(graph, mval, &mut HashSet::new(), &mut model_trace);
+            trace_loader_chain(graph, mval, "model", &mut HashSet::new(), &mut model_trace);
         }
 
         let mut pos_texts = Vec::new();
@@ -858,6 +892,7 @@ fn parse_comfy_graph(
                 &mut HashSet::new(),
                 &mut pos_texts,
                 &mut sys_prompts,
+                &mut clips,
             );
         }
         let mut neg_texts = Vec::new();
@@ -868,6 +903,7 @@ fn parse_comfy_graph(
                 &mut HashSet::new(),
                 &mut neg_texts,
                 &mut Vec::new(),
+                &mut clips,
             );
         }
 
@@ -893,6 +929,23 @@ fn parse_comfy_graph(
             .or_else(|| snode.inputs.get("noise_seed"))
             .and_then(|v| resolve_scalar_str(graph, v));
 
+        let mut extra = BTreeMap::new();
+        for key in ["denoise", "start_at_step", "end_at_step"] {
+            if let Some(value) = snode.inputs.get(key) {
+                extra.insert(key.to_owned(), comfy_number(graph, value));
+            }
+        }
+        if snode.class_type == "KSamplerAdvanced" {
+            for key in ["add_noise", "return_with_leftover_noise"] {
+                if let Some(value) = snode.inputs.get(key) {
+                    extra.insert(
+                        key.to_owned(),
+                        resolve_scalar_str(graph, value).unwrap_or_else(|| value.to_string()),
+                    );
+                }
+            }
+        }
+
         // Handle SamplerCustomAdvanced linked guider / noise / scheduler / sampler
         if snode.class_type == "SamplerCustomAdvanced" || snode.class_type == "SamplerCustom" {
             if let Some(g_id) = snode
@@ -908,7 +961,13 @@ fn parse_comfy_graph(
                             .and_then(|v| resolve_scalar_f64(graph, v));
                     }
                     if let Some(mval) = gnode.inputs.get("model") {
-                        trace_model_chain(graph, mval, &mut HashSet::new(), &mut model_trace);
+                        trace_loader_chain(
+                            graph,
+                            mval,
+                            "model",
+                            &mut HashSet::new(),
+                            &mut model_trace,
+                        );
                     }
                     if let Some(pval) = gnode
                         .inputs
@@ -921,6 +980,7 @@ fn parse_comfy_graph(
                             &mut HashSet::new(),
                             &mut pos_texts,
                             &mut sys_prompts,
+                            &mut clips,
                         );
                     }
                     if let Some(nval) = gnode.inputs.get("negative") {
@@ -930,6 +990,7 @@ fn parse_comfy_graph(
                             &mut HashSet::new(),
                             &mut neg_texts,
                             &mut Vec::new(),
+                            &mut clips,
                         );
                     }
                 }
@@ -940,6 +1001,11 @@ fn parse_comfy_graph(
                 .and_then(|v| resolve_linked_id(graph, v))
             {
                 if let Some(signode) = graph.get(&sig_id) {
+                    if let Some(value) = signode.inputs.get("denoise") {
+                        extra
+                            .entry("denoise".into())
+                            .or_insert_with(|| comfy_number(graph, value));
+                    }
                     scheduler = scheduler.or_else(|| {
                         signode
                             .inputs
@@ -953,7 +1019,13 @@ fn parse_comfy_graph(
                             .and_then(|v| resolve_scalar_i64(graph, v))
                     });
                     if let Some(mval) = signode.inputs.get("model") {
-                        trace_model_chain(graph, mval, &mut HashSet::new(), &mut model_trace);
+                        trace_loader_chain(
+                            graph,
+                            mval,
+                            "model",
+                            &mut HashSet::new(),
+                            &mut model_trace,
+                        );
                     }
                 }
             }
@@ -1010,11 +1082,21 @@ fn parse_comfy_graph(
             }
         }
 
-        let mut extra = Vec::new();
-        for sp in sys_prompts {
-            extra.push(("System Prompt".into(), sp));
+        // Model indices stay stable. Append CLIP-only loaders in conditioning traversal order.
+        let mut clip_visited = HashSet::new();
+        for clip in clips {
+            trace_loader_chain(graph, clip, "clip", &mut clip_visited, &mut model_trace);
         }
-        model_trace.loras.reverse();
+        for (index, strength) in model_trace.clip_strengths.into_iter().enumerate() {
+            if let Some(strength) = strength {
+                extra.insert(format!("lora.{index}.strength_clip"), strength);
+            }
+        }
+        let extra = sys_prompts
+            .into_iter()
+            .map(|sp| ("System Prompt".into(), sp))
+            .chain(extra)
+            .collect();
 
         stages.push(InspectedStage {
             stage_name: format!("{} (#{})", snode.class_type, sid),

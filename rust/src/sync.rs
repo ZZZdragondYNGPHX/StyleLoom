@@ -1,9 +1,10 @@
-use crate::db::VaultDb;
+use crate::db::{next_version, VaultDb};
 use crate::media;
 use crate::models::{
     CoreError, CoreResult, ImageAsset, PlatformSchema, PromptSnippet, StyleRecipe, SyncReport,
     SyncSnapshot, WebDavConfig,
 };
+use crate::semantic::{recipe_nodes, resolve_recipe_side, PromptSide};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use chrono::Utc;
@@ -12,6 +13,8 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use quick_xml::events::Event;
 use quick_xml::Reader;
+use rusqlite::{Transaction, TransactionBehavior};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -77,47 +80,19 @@ fn read_limited(reader: impl Read, limit: u64) -> CoreResult<Vec<u8>> {
     Ok(bytes)
 }
 
-fn resolve_snippet_ids_recursive(
-    db: &VaultDb,
-    recipes: &[StyleRecipe],
-) -> CoreResult<Vec<PromptSnippet>> {
-    let all_snippets = db.list_snippets(None, None, false)?;
-    let by_id: HashMap<String, PromptSnippet> = all_snippets
-        .into_iter()
-        .map(|s| (s.id.clone(), s))
-        .collect();
-
+fn selected_snippets(db: &VaultDb, recipes: &[StyleRecipe]) -> CoreResult<Vec<PromptSnippet>> {
     let mut needed = HashSet::new();
-    let mut queue = Vec::new();
-    for r in recipes {
-        for n in r.positive_nodes.iter().chain(r.negative_nodes.iter()) {
-            if let crate::models::PromptNode::SnippetRef { snippet_id, .. } = n {
-                if !snippet_id.is_empty() && needed.insert(snippet_id.clone()) {
-                    queue.push(snippet_id.clone());
-                }
-            }
+    // Artist classification has no bearing on the dependency walk.
+    let known = HashSet::new();
+    for recipe in recipes {
+        for side in [PromptSide::Positive, PromptSide::Negative] {
+            needed.extend(resolve_recipe_side(db, recipe, side, &known)?.dependencies);
         }
     }
-    let mut depth = 0;
-    while !queue.is_empty() && depth < 4 {
-        let cur = std::mem::take(&mut queue);
-        for sid in cur {
-            if let Some(sn) = by_id.get(&sid) {
-                for n in &sn.nodes {
-                    if let crate::models::PromptNode::SnippetRef { snippet_id, .. } = n {
-                        if !snippet_id.is_empty() && needed.insert(snippet_id.clone()) {
-                            queue.push(snippet_id.clone());
-                        }
-                    }
-                }
-            }
-        }
-        depth += 1;
-    }
-
-    Ok(needed
+    Ok(db
+        .list_snippets(None, None, false)?
         .into_iter()
-        .filter_map(|id| by_id.get(&id).cloned())
+        .filter(|s| needed.contains(&s.id))
         .collect())
 }
 
@@ -126,31 +101,27 @@ pub fn export_slpack(
     recipe_ids: Option<Vec<String>>,
     dest_path: &Path,
 ) -> CoreResult<SyncReport> {
-    let (schemas, snippets, recipes) = match recipe_ids {
-        None => (
-            db.list_schemas(false)?,
-            db.list_snippets(None, None, false)?,
-            db.list_recipes(&Default::default(), false)?,
-        ),
-        Some(ids) => {
-            let id_set: HashSet<String> = ids.into_iter().collect();
-            let all_recipes = db.list_recipes(&Default::default(), false)?;
-            let selected_recipes: Vec<StyleRecipe> = all_recipes
-                .into_iter()
-                .filter(|r| id_set.contains(&r.id))
-                .collect();
-            let schema_ids: HashSet<String> = selected_recipes
-                .iter()
-                .map(|r| r.schema_id.clone())
-                .collect();
-            let schemas: Vec<PlatformSchema> = db
-                .list_schemas(false)?
-                .into_iter()
-                .filter(|s| schema_ids.contains(&s.id))
-                .collect();
-            let snippets = resolve_snippet_ids_recursive(db, &selected_recipes)?;
-            (schemas, snippets, selected_recipes)
+    let mut recipes = db.list_recipes(&Default::default(), false)?;
+    let mut schemas = db.list_schemas(false)?;
+    if let Some(ids) = &recipe_ids {
+        let ids: HashSet<_> = ids.iter().collect();
+        recipes.retain(|r| ids.contains(&r.id));
+        let schema_ids: HashSet<_> = recipes.iter().map(|r| &r.schema_id).collect();
+        schemas.retain(|s| schema_ids.contains(&s.id));
+    }
+    // Deleted snippets are absent from the pack. Freeze their fallback in the export copy.
+    for recipe in &mut recipes {
+        if let Cow::Owned(nodes) = recipe_nodes(db, recipe, PromptSide::Positive)? {
+            recipe.positive_nodes = nodes;
         }
+        if let Cow::Owned(nodes) = recipe_nodes(db, recipe, PromptSide::Negative)? {
+            recipe.negative_nodes = nodes;
+        }
+    }
+    let snippets = if recipe_ids.is_some() {
+        selected_snippets(db, &recipes)?
+    } else {
+        db.list_snippets(None, None, false)?
     };
 
     let mut asset_map: HashMap<String, ImageAsset> = db
@@ -184,9 +155,9 @@ pub fn export_slpack(
     let snapshot = SyncSnapshot {
         format_version: 1,
         exported_at: Utc::now().timestamp(),
-        schemas: schemas.clone(),
-        snippets: snippets.clone(),
-        recipes: recipes.clone(),
+        schemas,
+        snippets,
+        recipes,
         assets: seen_sha
             .iter()
             .filter_map(|sha| asset_map.get(sha).cloned())
@@ -234,13 +205,13 @@ pub fn export_slpack(
 
     Ok(SyncReport {
         uploaded_blobs,
-        pushed_schemas: schemas.len(),
-        pushed_snippets: snippets.len(),
-        pushed_recipes: recipes.len(),
+        pushed_schemas: snapshot.schemas.len(),
+        pushed_snippets: snapshot.snippets.len(),
+        pushed_recipes: snapshot.recipes.len(),
         message: format!(
             "已导出 .slpack：{} 张画师串卡片、{} 条提示词预设、{} 张图片",
-            recipes.len(),
-            snippets.len(),
+            snapshot.recipes.len(),
+            snapshot.snippets.len(),
             uploaded_blobs
         ),
         ..Default::default()
@@ -306,14 +277,19 @@ pub fn import_slpack(db: &VaultDb, src_path: &Path) -> CoreResult<SyncReport> {
             )));
         }
     }
+    let mut imported_assets = Vec::new();
     for name in blob_names {
         let zf = zip
             .by_name(&name)
             .map_err(|e| CoreError::Sync(e.to_string()))?;
         let bytes = read_limited(zf, 256 * 1024 * 1024)?;
         let asset = media::import_image_bytes(&db.vault_dir, &bytes)?;
-        db.upsert_image_asset(&asset)?;
+        imported_assets.push(asset);
         report.downloaded_blobs += 1;
+    }
+    let transaction = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)?;
+    for asset in &imported_assets {
+        db.upsert_image_asset(asset)?;
     }
     let assets: HashMap<_, _> = db
         .list_image_assets()?
@@ -324,36 +300,12 @@ pub fn import_slpack(db: &VaultDb, src_path: &Path) -> CoreResult<SyncReport> {
         normalize_recipe_images(recipe, &assets);
     }
 
-    for s in snapshot.schemas {
-        let local = db.get_schema(&s.id)?;
-        if local.map(|l| s.updated_at > l.updated_at).unwrap_or(true) {
-            db.upsert_schema_raw(&s)?;
-            report.pulled_schemas += 1;
-        }
-    }
-
-    for sn in snapshot.snippets {
-        let local = db.get_snippet(&sn.id)?;
-        if local.map(|l| sn.updated_at > l.updated_at).unwrap_or(true) {
-            db.upsert_snippet_raw(&sn)?;
-            report.pulled_snippets += 1;
-        }
-    }
-
-    for r in snapshot.recipes {
-        let local = db.get_recipe(&r.id)?;
-        match local {
-            None => {
-                db.upsert_recipe_raw(&r)?;
-                report.pulled_recipes += 1;
-            }
-            Some(l) if r.updated_at > l.updated_at => {
-                db.upsert_recipe_raw(&r)?;
-                report.pulled_recipes += 1;
-            }
-            _ => {}
-        }
-    }
+    (
+        report.pulled_schemas,
+        report.pulled_snippets,
+        report.pulled_recipes,
+    ) = db.write_newer_records(&snapshot)?;
+    transaction.commit()?;
 
     report.message = format!(
         "已导入 .slpack：{} 张画师串卡片、{} 条提示词预设、{} 张图片",
@@ -520,7 +472,10 @@ fn fetch_remote_snapshot(
 ) -> CoreResult<(Option<SyncSnapshot>, Option<String>)> {
     match agent.get(snapshot_url).set("Authorization", auth).call() {
         Ok(resp) => {
-            let etag = resp.header("ETag").map(str::to_string);
+            let etag = resp
+                .header("ETag")
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
             let compressed = read_limited(resp.into_reader(), 32 * 1024 * 1024)?;
             let dec = GzDecoder::new(compressed.as_slice());
             let json_bytes = read_limited(dec, 32 * 1024 * 1024)?;
@@ -533,12 +488,46 @@ fn fetch_remote_snapshot(
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct LocalRecords {
+    schemas: HashMap<String, PlatformSchema>,
+    snippets: HashMap<String, PromptSnippet>,
+    recipes: HashMap<String, StyleRecipe>,
+}
+
+impl LocalRecords {
+    fn read(db: &VaultDb) -> CoreResult<Self> {
+        Ok(Self {
+            schemas: db
+                .list_schemas(true)?
+                .into_iter()
+                .map(|s| (s.id.clone(), s))
+                .collect(),
+            snippets: db
+                .list_snippets(None, None, true)?
+                .into_iter()
+                .map(|s| (s.id.clone(), s))
+                .collect(),
+            recipes: db
+                .list_recipes(&Default::default(), true)?
+                .into_iter()
+                .map(|r| (r.id.clone(), r))
+                .collect(),
+        })
+    }
+}
+
 pub fn sync_webdav(db: &VaultDb, cfg: &WebDavConfig) -> CoreResult<SyncReport> {
     let base = normalized_endpoint(cfg)?;
     let rdir = normalized_remote_dir(cfg)?;
     let auth = auth_header(cfg);
     let agent = webdav_agent();
     let is_koofr = cfg.preset == "koofr" || base.contains("koofr.net");
+
+    let read = Transaction::new_unchecked(&db.conn, TransactionBehavior::Deferred)?;
+    let local = LocalRecords::read(db)?;
+    read.commit()?;
+    let mut merged = local.clone();
 
     let root_url = ensure_sync_root(&agent, &auth, &base, &rdir, is_koofr)?;
     let blobs_url = format!("{root_url}/blobs");
@@ -561,7 +550,15 @@ pub fn sync_webdav(db: &VaultDb, cfg: &WebDavConfig) -> CoreResult<SyncReport> {
     // 2. Fetch remote snapshot
     let (remote_snap_opt, remote_etag) =
         fetch_remote_snapshot(&agent, &auth, &snapshot_url, is_koofr)?;
-    let remote_exists = remote_snap_opt.is_some();
+    let precondition = match (remote_snap_opt.is_some(), remote_etag.as_deref()) {
+        (true, Some(etag)) => ("If-Match", etag),
+        (true, None) => {
+            return Err(CoreError::Sync(
+                "远端快照缺少 ETag，已中止同步以防止并发覆盖".into(),
+            ))
+        }
+        (false, _) => ("If-None-Match", "*"),
+    };
     let sync_key = format!("webdav_last_sync:{root_url}");
     let last_sync_at = db
         .get_setting(&sync_key)?
@@ -570,53 +567,33 @@ pub fn sync_webdav(db: &VaultDb, cfg: &WebDavConfig) -> CoreResult<SyncReport> {
 
     let mut report = SyncReport::default();
 
-    // Merge recipe records in memory until their images are ready.
-    let local_schemas: HashMap<String, PlatformSchema> = db
-        .list_schemas(true)?
-        .into_iter()
-        .map(|s| (s.id.clone(), s))
-        .collect();
-    let local_snippets: HashMap<String, PromptSnippet> = db
-        .list_snippets(None, None, true)?
-        .into_iter()
-        .map(|s| (s.id.clone(), s))
-        .collect();
-    let local_recipes: HashMap<String, StyleRecipe> = db
-        .list_recipes(&Default::default(), true)?
-        .into_iter()
-        .map(|r| (r.id.clone(), r))
-        .collect();
-
-    let mut merged_schemas = local_schemas.clone();
-    let mut merged_snippets = local_snippets.clone();
-    let mut merged_recipes = local_recipes.clone();
-
     if let Some(rsnap) = remote_snap_opt {
         let remote_schema_ids: HashSet<_> = rsnap.schemas.iter().map(|s| &s.id).collect();
         let remote_snippet_ids: HashSet<_> = rsnap.snippets.iter().map(|s| &s.id).collect();
         let remote_recipe_ids: HashSet<_> = rsnap.recipes.iter().map(|r| &r.id).collect();
-        report.pushed_schemas = local_schemas
+        report.pushed_schemas = local
+            .schemas
             .keys()
             .filter(|id| !remote_schema_ids.contains(id))
             .count();
-        report.pushed_snippets = local_snippets
+        report.pushed_snippets = local
+            .snippets
             .keys()
             .filter(|id| !remote_snippet_ids.contains(id))
             .count();
-        report.pushed_recipes = local_recipes
+        report.pushed_recipes = local
+            .recipes
             .keys()
             .filter(|id| !remote_recipe_ids.contains(id))
             .count();
         for rs in rsnap.schemas {
-            match local_schemas.get(&rs.id) {
+            match local.schemas.get(&rs.id) {
                 None => {
-                    db.upsert_schema_raw(&rs)?;
-                    merged_schemas.insert(rs.id.clone(), rs);
+                    merged.schemas.insert(rs.id.clone(), rs);
                     report.pulled_schemas += 1;
                 }
                 Some(ls) if rs.updated_at > ls.updated_at => {
-                    db.upsert_schema_raw(&rs)?;
-                    merged_schemas.insert(rs.id.clone(), rs);
+                    merged.schemas.insert(rs.id.clone(), rs);
                     report.pulled_schemas += 1;
                 }
                 Some(ls) if ls.updated_at > rs.updated_at => {
@@ -626,11 +603,10 @@ pub fn sync_webdav(db: &VaultDb, cfg: &WebDavConfig) -> CoreResult<SyncReport> {
             }
         }
 
-        for rsn in rsnap.snippets {
-            match local_snippets.get(&rsn.id) {
+        for mut rsn in rsnap.snippets {
+            match local.snippets.get(&rsn.id) {
                 None => {
-                    db.upsert_snippet_raw(&rsn)?;
-                    merged_snippets.insert(rsn.id.clone(), rsn);
+                    merged.snippets.insert(rsn.id.clone(), rsn);
                     report.pulled_snippets += 1;
                 }
                 Some(lsn) if rsn != *lsn => {
@@ -649,13 +625,12 @@ pub fn sync_webdav(db: &VaultDb, cfg: &WebDavConfig) -> CoreResult<SyncReport> {
                         conflict.id = Uuid::new_v4().to_string();
                         conflict.name = format!("{} (冲突副本)", conflict.name);
                         conflict.updated_at = Utc::now().timestamp_millis();
-                        db.upsert_snippet_raw(&conflict)?;
-                        merged_snippets.insert(conflict.id.clone(), conflict);
+                        merged.snippets.insert(conflict.id.clone(), conflict);
                         report.conflict_copies += 1;
                     }
                     if rsn.updated_at >= lsn.updated_at {
-                        db.upsert_snippet_raw(&rsn)?;
-                        merged_snippets.insert(rsn.id.clone(), rsn);
+                        rsn.updated_at = next_version(Some(lsn.updated_at), rsn.updated_at)?;
+                        merged.snippets.insert(rsn.id.clone(), rsn);
                         report.pulled_snippets += 1;
                     } else {
                         report.pushed_snippets += 1;
@@ -665,10 +640,10 @@ pub fn sync_webdav(db: &VaultDb, cfg: &WebDavConfig) -> CoreResult<SyncReport> {
             }
         }
 
-        for rr in rsnap.recipes {
-            match local_recipes.get(&rr.id) {
+        for mut rr in rsnap.recipes {
+            match local.recipes.get(&rr.id) {
                 None => {
-                    merged_recipes.insert(rr.id.clone(), rr);
+                    merged.recipes.insert(rr.id.clone(), rr);
                     report.pulled_recipes += 1;
                 }
                 Some(lr) if rr != *lr => {
@@ -686,11 +661,12 @@ pub fn sync_webdav(db: &VaultDb, cfg: &WebDavConfig) -> CoreResult<SyncReport> {
                         conflict.id = Uuid::new_v4().to_string();
                         conflict.title = format!("{} (冲突副本)", conflict.title);
                         conflict.updated_at = Utc::now().timestamp_millis();
-                        merged_recipes.insert(conflict.id.clone(), conflict);
+                        merged.recipes.insert(conflict.id.clone(), conflict);
                         report.conflict_copies += 1;
                     }
                     if rr.updated_at >= lr.updated_at {
-                        merged_recipes.insert(rr.id.clone(), rr);
+                        rr.updated_at = next_version(Some(lr.updated_at), rr.updated_at)?;
+                        merged.recipes.insert(rr.id.clone(), rr);
                         report.pulled_recipes += 1;
                     } else {
                         report.pushed_recipes += 1;
@@ -700,10 +676,22 @@ pub fn sync_webdav(db: &VaultDb, cfg: &WebDavConfig) -> CoreResult<SyncReport> {
             }
         }
     } else {
-        report.pushed_schemas = merged_schemas.len();
-        report.pushed_snippets = merged_snippets.len();
-        report.pushed_recipes = merged_recipes.len();
+        report.pushed_schemas = merged.schemas.len();
+        report.pushed_snippets = merged.snippets.len();
+        report.pushed_recipes = merged.recipes.len();
     }
+
+    // Validate merged expansion & index budget BEFORE uploading any blobs to WebDAV
+    // so an invalid merged snapshot never leaves orphaned remote blobs.
+    let pre_snap = SyncSnapshot {
+        format_version: 1,
+        exported_at: Utc::now().timestamp_millis(),
+        schemas: merged.schemas.values().cloned().collect(),
+        snippets: merged.snippets.values().cloned().collect(),
+        recipes: merged.recipes.values().cloned().collect(),
+        assets: Vec::new(),
+    };
+    VaultDb::validate_snapshot_indexes(&pre_snap)?;
 
     let mut asset_map: HashMap<_, _> = db
         .list_image_assets()?
@@ -711,7 +699,8 @@ pub fn sync_webdav(db: &VaultDb, cfg: &WebDavConfig) -> CoreResult<SyncReport> {
         .map(|asset| (asset.sha256.clone(), asset))
         .collect();
     let mut synced_images = HashSet::new();
-    for recipe in merged_recipes.values().filter(|recipe| !recipe.deleted) {
+    let mut new_assets = Vec::new();
+    for recipe in merged.recipes.values().filter(|recipe| !recipe.deleted) {
         for image in &recipe.images {
             validate_image_paths(
                 &image.sha256,
@@ -770,48 +759,56 @@ pub fn sync_webdav(db: &VaultDb, cfg: &WebDavConfig) -> CoreResult<SyncReport> {
                         "卡片原图格式与记录不一致：{filename}"
                     )));
                 }
-                db.upsert_image_asset(&asset)?;
+                new_assets.push(asset.clone());
                 asset_map.insert(asset.sha256.clone(), asset);
             }
         }
     }
 
     // Publish only after all referenced images are available.
-    for recipe in merged_recipes.values_mut() {
+    for recipe in merged.recipes.values_mut() {
         normalize_recipe_images(recipe, &asset_map);
+        if let Some(old) = local.recipes.get(&recipe.id).filter(|old| *old != recipe) {
+            recipe.updated_at = next_version(Some(old.updated_at), recipe.updated_at)?;
+        }
     }
-    db.apply_synced_recipes(&local_recipes, &merged_recipes)?;
     let now = Utc::now().timestamp_millis();
     let final_snap = SyncSnapshot {
         format_version: 1,
         exported_at: now,
-        schemas: merged_schemas.into_values().collect(),
-        snippets: merged_snippets.into_values().collect(),
-        recipes: merged_recipes.into_values().collect(),
+        schemas: merged.schemas.into_values().collect(),
+        snippets: merged.snippets.into_values().collect(),
+        recipes: merged.recipes.into_values().collect(),
         assets: asset_map
             .into_values()
             .filter(|asset| synced_images.contains(&asset.sha256))
             .collect(),
     };
+    VaultDb::validate_snapshot_indexes(&final_snap)?;
     let json_bytes = serde_json::to_vec(&final_snap)?;
     let mut enc = GzEncoder::new(Vec::new(), Compression::default());
     enc.write_all(&json_bytes)?;
     let gz_bytes = enc.finish()?;
 
-    let mut upload = agent
+    // Finish network I/O before taking the SQLite write lock.
+    agent
         .put(&snapshot_url)
         .set("Authorization", &auth)
-        .set("Content-Type", "application/gzip");
-    if let Some(etag) = remote_etag {
-        upload = upload.set("If-Match", &etag);
-    } else if !remote_exists {
-        upload = upload.set("If-None-Match", "*");
-    }
-    upload
+        .set("Content-Type", "application/gzip")
+        .set(precondition.0, precondition.1)
         .send_bytes(&gz_bytes)
         .map_err(|e| map_ureq_err(e, is_koofr))?;
 
+    let transaction = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)?;
+    if LocalRecords::read(db)? != local {
+        return Err(CoreError::Sync("同步期间本地数据有更新，请重新同步".into()));
+    }
+    for asset in &new_assets {
+        db.upsert_image_asset(asset)?;
+    }
+    db.write_newer_records(&final_snap)?;
     db.set_setting(&sync_key, &serde_json::json!(now))?;
+    transaction.commit()?;
 
     report.message = format!(
         "WebDAV 同步完成：上传图片 {}、下载图片 {}、拉取卡片 {}、推送卡片 {}、冲突副本 {}",

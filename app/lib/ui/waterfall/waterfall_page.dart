@@ -1,13 +1,16 @@
 import 'dart:io';
 import 'dart:ui';
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/core_models.dart';
+import '../../models/lab_models.dart';
 import '../../state/app_controller.dart';
 import '../../theme/app_theme.dart';
 import '../widgets/copy_helpers.dart';
+import '../widgets/visual_dna_widgets.dart';
 
 class WaterfallPage extends StatefulWidget {
   const WaterfallPage({
@@ -28,6 +31,23 @@ class WaterfallPage extends StatefulWidget {
 class _WaterfallPageState extends State<WaterfallPage> {
   final TextEditingController _searchCtrl = TextEditingController();
   double _baseScaleCols = 2.0;
+  bool _visualDiscoveryExpanded = false;
+
+  Future<void> _pickExternalImageForSearch() async {
+    final version = widget.controller.visualSearchVersion;
+    const group = XTypeGroup(
+      label: '参考图片',
+      extensions: ['png', 'jpg', 'jpeg', 'webp'],
+    );
+    final file = await openFile(acceptedTypeGroups: [group]);
+    if (!mounted || file == null) return;
+    final bytes = await file.readAsBytes();
+    if (!mounted || widget.controller.visualSearchVersion != version) return;
+    await widget.controller.runExternalImageVisualSearch(
+      bytes: bytes,
+      label: file.name,
+    );
+  }
 
   @override
   void initState() {
@@ -47,6 +67,14 @@ class _WaterfallPageState extends State<WaterfallPage> {
   void dispose() {
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  Future<StyleRecipe?> _resolveRecipeForHit(VisualSearchHit hit) async {
+    final existing = widget.controller.recipeById(hit.recipeId);
+    if (existing != null) return existing;
+    final fetched = await widget.controller.client.getRecipe(hit.recipeId);
+    if (fetched.deleted) return null;
+    return fetched;
   }
 
   Future<void> _copySide(
@@ -187,87 +215,120 @@ class _WaterfallPageState extends State<WaterfallPage> {
     final c = EditorialColors.of(context);
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       backgroundColor: c.surface,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
       builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(18, 12, 18, 18),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Center(
-                child: Container(
-                  width: 38,
-                  height: 4,
-                  margin: const EdgeInsets.only(bottom: 14),
-                  decoration: BoxDecoration(
-                    color: c.hairline,
-                    borderRadius: BorderRadius.circular(999),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(ctx).height * 0.85,
+          ),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(18, 12, 18, 18),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Center(
+                  child: Container(
+                    width: 38,
+                    height: 4,
+                    margin: const EdgeInsets.only(bottom: 14),
+                    decoration: BoxDecoration(
+                      color: c.hairline,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
                   ),
                 ),
-              ),
-              Text(
-                recipe.title.isEmpty ? '未命名画师串' : recipe.title,
-                style: StyleLoomTheme.serifStyle(
-                  fontSize: 17,
-                  fontWeight: FontWeight.w700,
-                  color: c.ink,
+                Text(
+                  recipe.title.isEmpty ? '未命名画师串' : recipe.title,
+                  style: StyleLoomTheme.serifStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w700,
+                    color: c.ink,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 2),
-              Text(
-                widget.controller.schemaById(recipe.schemaId)?.displayLabel ??
-                    recipe.schemaId,
-                style: TextStyle(fontSize: 12, color: c.muted),
-              ),
-              const SizedBox(height: 14),
-              _SheetActionRow(
-                icon: Icons.copy_rounded,
-                label: '复制正面提示词',
-                accent: true,
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _copySide(recipe, 'positive', TargetSyntax.asIs);
-                },
-              ),
-              _SheetActionRow(
-                icon: Icons.remove_circle_outline_rounded,
-                label: '复制负面提示词',
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _copySide(recipe, 'negative', TargetSyntax.asIs);
-                },
-              ),
-              _SheetActionRow(
-                icon: Icons.swap_horiz_rounded,
-                label: '转换权重语法后复制正面词',
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _pickSyntaxAndCopy(recipe, 'positive');
-                },
-              ),
-              _SheetActionRow(
-                icon: Icons.copy_all_rounded,
-                label: '克隆到其他模型',
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _showCloneDialog(recipe);
-                },
-              ),
-              _SheetActionRow(
-                icon: recipe.favorite
-                    ? Icons.star_rounded
-                    : Icons.star_border_rounded,
-                label: recipe.favorite ? '取消收藏' : '加入收藏',
-                onTap: () {
-                  Navigator.pop(ctx);
-                  widget.controller.toggleFavorite(recipe);
-                },
-              ),
-            ],
+                const SizedBox(height: 2),
+                Text(
+                  widget.controller.schemaById(recipe.schemaId)?.displayLabel ??
+                      recipe.schemaId,
+                  style: TextStyle(fontSize: 12, color: c.muted),
+                ),
+                const SizedBox(height: 14),
+                _SheetActionRow(
+                  icon: Icons.copy_rounded,
+                  label: '复制正面提示词',
+                  accent: true,
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _copySide(recipe, 'positive', TargetSyntax.asIs);
+                  },
+                ),
+                _SheetActionRow(
+                  icon: Icons.remove_circle_outline_rounded,
+                  label: '复制负面提示词',
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _copySide(recipe, 'negative', TargetSyntax.asIs);
+                  },
+                ),
+                _SheetActionRow(
+                  icon: Icons.swap_horiz_rounded,
+                  label: '转换权重语法后复制正面词',
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _pickSyntaxAndCopy(recipe, 'positive');
+                  },
+                ),
+                _SheetActionRow(
+                  icon: Icons.auto_fix_high_rounded,
+                  label: '加入织机实验室',
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    widget.controller.addRecipeToLoom(recipe.id);
+                  },
+                ),
+                _SheetActionRow(
+                  icon: Icons.palette_outlined,
+                  label: '找相近画风',
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    widget.controller.runSimilarVisualSearch(recipe);
+                  },
+                ),
+                _SheetActionRow(
+                  icon: Icons.shuffle_rounded,
+                  label: '找平替画师串（视觉近 · 画师不同）',
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    widget.controller.runInverseArtistSearch(recipe);
+                  },
+                ),
+                _SheetActionRow(
+                  icon: Icons.copy_all_rounded,
+                  label: '克隆到其他模型',
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _showCloneDialog(recipe);
+                  },
+                ),
+                _SheetActionRow(
+                  icon: recipe.favorite
+                      ? Icons.star_rounded
+                      : Icons.star_border_rounded,
+                  label: recipe.favorite ? '取消收藏' : '加入收藏',
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    runActionWithFeedback(
+                      context,
+                      () => widget.controller.toggleFavoriteById(recipe.id),
+                    );
+                  },
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -357,70 +418,229 @@ class _WaterfallPageState extends State<WaterfallPage> {
                 isDesktop: widget.isDesktop,
               ),
 
+              // 可展开「色调与视觉发现」胶囊条
+              _VisualDiscoveryStrip(
+                controller: ctrl,
+                expanded:
+                    _visualDiscoveryExpanded || ctrl.isVisualSearchActive,
+                onToggleExpanded: () => setState(
+                  () => _visualDiscoveryExpanded = !_visualDiscoveryExpanded,
+                ),
+                onPickExternalImage: () => runActionWithFeedback(
+                  context,
+                  _pickExternalImageForSearch,
+                ),
+              ),
+
+              // 视觉检索结果横幅
+              if (ctrl.isVisualSearchActive || ctrl.visualSearchLoading)
+                _VisualSearchBanner(controller: ctrl),
+
               Expanded(
-                child: ctrl.recipes.isEmpty
-                    ? Center(
-                        child: SingleChildScrollView(
-                          child: _EmptyWaterfallView(
-                            onCreate: () => ctrl.openNewRecipeDraft(),
-                            onOpenInspector: () => ctrl.setNavIndex(2),
-                          ),
-                        ),
-                      )
-                    : GestureDetector(
-                        onScaleStart: (_) {
-                          _baseScaleCols = cols.toDouble();
-                        },
-                        onScaleUpdate: (details) {
-                          if (widget.isDesktop || details.pointerCount < 2) {
-                            return;
-                          }
-                          final nextCols = (_baseScaleCols / details.scale)
-                              .round()
-                              .clamp(1, 4);
-                          if (nextCols != ctrl.mobileColumns) {
-                            ctrl.setColumns(mobile: nextCols);
-                          }
-                        },
-                        child: MasonryGridView.count(
-                          padding: EdgeInsets.only(
-                            top: 18,
-                            bottom: widget.isDesktop ? 42 : 96,
-                          ),
-                          crossAxisCount: cols,
-                          mainAxisSpacing: widget.isDesktop ? 20 : 12,
-                          crossAxisSpacing: widget.isDesktop ? 20 : 12,
-                          itemCount: ctrl.recipes.length,
-                          itemBuilder: (context, idx) {
-                            final recipe = ctrl.recipes[idx];
-                            final schema = ctrl.schemaById(recipe.schemaId);
-                            final isSelected =
-                                ctrl.selectedRecipe?.id == recipe.id;
-                            return _EditorialRecipeCard(
-                              recipe: recipe,
-                              schemaLabel: schema?.modelName ?? recipe.schemaId,
-                              thumbAbsPath: recipe.images.isNotEmpty
-                                  ? ctrl.client.resolveVaultPath(
-                                      recipe.images.first.thumbRelPath,
-                                    )
-                                  : '',
-                              selected: isSelected,
-                              isDesktop: widget.isDesktop,
-                              onTap: () => widget.onOpenRecipe(recipe),
-                              onLongPress: () => _showMobileQuickMenu(recipe),
-                              onToggleFav: () => ctrl.toggleFavorite(recipe),
-                              onCopyPositive: (t) =>
-                                  _copySide(recipe, 'positive', t),
-                              onCopyNegative: (t) =>
-                                  _copySide(recipe, 'negative', t),
-                            );
-                          },
-                        ),
-                      ),
+                child: _buildGridContent(context, ctrl, cols),
               ),
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildGridContent(
+    BuildContext context,
+    AppController ctrl,
+    int cols,
+  ) {
+    final c = EditorialColors.of(context);
+    final visualHits = ctrl.visualSearchHits;
+
+    if (visualHits != null) {
+      if (ctrl.visualSearchLoading) {
+        return Center(child: CircularProgressIndicator(color: c.accent));
+      }
+      if (visualHits.isEmpty) {
+        return Center(
+          child: Container(
+            constraints: const BoxConstraints(maxWidth: 420),
+            padding: const EdgeInsets.all(24),
+            decoration: BoxDecoration(
+              color: c.surface,
+              borderRadius: BorderRadius.circular(20),
+              boxShadow: c.cardShadow,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.palette_outlined, size: 30, color: c.muted),
+                const SizedBox(height: 10),
+                Text(
+                  '未找到符合该视觉条件的画师串',
+                  style: StyleLoomTheme.serifStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: c.ink,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '可尝试切换氛围、色板，或退出视觉检索返回全部画册。',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 12.5, color: c.muted),
+                ),
+                const SizedBox(height: 14),
+                OutlinedButton(
+                  onPressed: ctrl.clearVisualSearch,
+                  child: const Text('返回全部画册'),
+                ),
+              ],
+            ),
+          ),
+        );
+      }
+      return MasonryGridView.count(
+        padding: EdgeInsets.only(
+          top: 16,
+          bottom: widget.isDesktop ? 42 : 96,
+        ),
+        crossAxisCount: cols,
+        mainAxisSpacing: widget.isDesktop ? 20 : 12,
+        crossAxisSpacing: widget.isDesktop ? 20 : 12,
+        itemCount: visualHits.length,
+        itemBuilder: (context, idx) {
+          final hit = visualHits[idx];
+          final existing = ctrl.recipeById(hit.recipeId);
+          final displayRecipe = existing ??
+              StyleRecipe(
+                id: hit.recipeId,
+                title: hit.recipeTitle,
+                schemaId: hit.schemaId,
+                images: [
+                  RecipeImageRef(
+                    sha256: hit.matchedSha256,
+                    ext: 'png',
+                    width: 832,
+                    height: 1216,
+                    blobRelPath: '',
+                    thumbRelPath: hit.thumbRelPath,
+                  ),
+                ],
+              );
+          final schema = ctrl.schemaById(displayRecipe.schemaId);
+          final thumbRel = hit.thumbRelPath.isNotEmpty
+              ? hit.thumbRelPath
+              : (displayRecipe.images.isNotEmpty
+                  ? displayRecipe.images.first.thumbRelPath
+                  : '');
+          return _EditorialRecipeCard(
+            recipe: displayRecipe,
+            schemaLabel: schema?.modelName ?? displayRecipe.schemaId,
+            thumbAbsPath: thumbRel.isNotEmpty
+                ? ctrl.client.resolveVaultPath(thumbRel)
+                : '',
+            selected: ctrl.selectedRecipe?.id == hit.recipeId,
+            isDesktop: widget.isDesktop,
+            visualHit: hit,
+            isInverseMode: ctrl.activeVisualMode == 'inverse_artist',
+            onTap: () => existing != null
+                ? widget.onOpenRecipe(existing)
+                : ctrl.openRecipeById(hit.recipeId),
+            onLongPress: () => runActionWithFeedback(context, () async {
+              final full = await _resolveRecipeForHit(hit);
+              if (full != null && mounted) _showMobileQuickMenu(full);
+            }),
+            onToggleFav: () => runActionWithFeedback(
+              context,
+              () => ctrl.toggleFavoriteById(hit.recipeId),
+            ),
+            onCopyPositive: (t) async {
+              final full = await _resolveRecipeForHit(hit);
+              if (full != null && mounted) {
+                await _copySide(full, 'positive', t);
+              }
+            },
+            onCopyNegative: (t) async {
+              final full = await _resolveRecipeForHit(hit);
+              if (full != null && mounted) {
+                await _copySide(full, 'negative', t);
+              }
+            },
+            onAddToLoom: () => runActionWithFeedback(context, () async {
+              final full = await _resolveRecipeForHit(hit);
+              if (full != null && mounted) ctrl.addRecipeToLoom(full.id);
+            }),
+            onFindSimilar: () => runActionWithFeedback(
+              context,
+              () => ctrl.runSimilarVisualSearchById(hit.recipeId),
+            ),
+            onFindInverse: () => runActionWithFeedback(
+              context,
+              () => ctrl.runInverseArtistSearchById(hit.recipeId),
+            ),
+          );
+        },
+      );
+    }
+
+    if (ctrl.recipes.isEmpty) {
+      return Center(
+        child: SingleChildScrollView(
+          child: _EmptyWaterfallView(
+            onCreate: () => ctrl.openNewRecipeDraft(),
+            onOpenInspector: () => ctrl.setNavIndex(2),
+          ),
+        ),
+      );
+    }
+
+    return GestureDetector(
+      onScaleStart: (_) {
+        _baseScaleCols = cols.toDouble();
+      },
+      onScaleUpdate: (details) {
+        if (widget.isDesktop || details.pointerCount < 2) {
+          return;
+        }
+        final nextCols = (_baseScaleCols / details.scale).round().clamp(1, 4);
+        if (nextCols != ctrl.mobileColumns) {
+          ctrl.setColumns(mobile: nextCols);
+        }
+      },
+      child: MasonryGridView.count(
+        padding: EdgeInsets.only(
+          top: 18,
+          bottom: widget.isDesktop ? 42 : 96,
+        ),
+        crossAxisCount: cols,
+        mainAxisSpacing: widget.isDesktop ? 20 : 12,
+        crossAxisSpacing: widget.isDesktop ? 20 : 12,
+        itemCount: ctrl.recipes.length,
+        itemBuilder: (context, idx) {
+          final recipe = ctrl.recipes[idx];
+          final schema = ctrl.schemaById(recipe.schemaId);
+          final isSelected = ctrl.selectedRecipe?.id == recipe.id;
+          return _EditorialRecipeCard(
+            recipe: recipe,
+            schemaLabel: schema?.modelName ?? recipe.schemaId,
+            thumbAbsPath: recipe.images.isNotEmpty
+                ? ctrl.client.resolveVaultPath(
+                    recipe.images.first.thumbRelPath,
+                  )
+                : '',
+            selected: isSelected,
+            isDesktop: widget.isDesktop,
+            onTap: () => widget.onOpenRecipe(recipe),
+            onLongPress: () => _showMobileQuickMenu(recipe),
+            onToggleFav: () => runActionWithFeedback(
+              context,
+              () => ctrl.toggleFavoriteById(recipe.id),
+            ),
+            onCopyPositive: (t) => _copySide(recipe, 'positive', t),
+            onCopyNegative: (t) => _copySide(recipe, 'negative', t),
+            onAddToLoom: () => ctrl.addRecipeToLoom(recipe.id),
+            onFindSimilar: () => ctrl.runSimilarVisualSearch(recipe),
+            onFindInverse: () => ctrl.runInverseArtistSearch(recipe),
+          );
+        },
       ),
     );
   }
@@ -865,6 +1085,11 @@ class _EditorialRecipeCard extends StatefulWidget {
     required this.onToggleFav,
     required this.onCopyPositive,
     required this.onCopyNegative,
+    required this.onAddToLoom,
+    required this.onFindSimilar,
+    required this.onFindInverse,
+    this.visualHit,
+    this.isInverseMode = false,
   });
 
   final StyleRecipe recipe;
@@ -877,6 +1102,11 @@ class _EditorialRecipeCard extends StatefulWidget {
   final VoidCallback onToggleFav;
   final Future<void> Function(TargetSyntax target) onCopyPositive;
   final Future<void> Function(TargetSyntax target) onCopyNegative;
+  final VoidCallback onAddToLoom;
+  final VoidCallback onFindSimilar;
+  final VoidCallback onFindInverse;
+  final VisualSearchHit? visualHit;
+  final bool isInverseMode;
 
   @override
   State<_EditorialRecipeCard> createState() => _EditorialRecipeCardState();
@@ -884,6 +1114,7 @@ class _EditorialRecipeCard extends StatefulWidget {
 
 class _EditorialRecipeCardState extends State<_EditorialRecipeCard> {
   bool _hovered = false;
+  bool _menuOpen = false;
 
   @override
   Widget build(BuildContext context) {
@@ -896,6 +1127,8 @@ class _EditorialRecipeCardState extends State<_EditorialRecipeCard> {
         ? File(widget.thumbAbsPath)
         : null;
     final hasFile = file != null && file.existsSync();
+    final isElevated = _hovered || _menuOpen;
+    final showHoverDock = widget.isDesktop && isElevated;
 
     return MouseRegion(
       cursor: SystemMouseCursors.click,
@@ -909,7 +1142,7 @@ class _EditorialRecipeCardState extends State<_EditorialRecipeCard> {
           curve: Curves.easeOutCubic,
           transform: Matrix4.translationValues(
             0,
-            widget.isDesktop && _hovered ? -4 : 0,
+            showHoverDock ? -4 : 0,
             0,
           ),
           decoration: BoxDecoration(
@@ -918,7 +1151,7 @@ class _EditorialRecipeCardState extends State<_EditorialRecipeCard> {
             border: widget.selected
                 ? Border.all(color: c.accent, width: 2)
                 : null,
-            boxShadow: _hovered ? c.cardHoverShadow : c.cardShadow,
+            boxShadow: isElevated ? c.cardHoverShadow : c.cardShadow,
           ),
           clipBehavior: Clip.antiAlias,
           child: AspectRatio(
@@ -1005,7 +1238,7 @@ class _EditorialRecipeCardState extends State<_EditorialRecipeCard> {
                 // 有图片时的极简底部标题（悬停时让位给快捷操作栏）
                 if (hasFile &&
                     widget.recipe.title.isNotEmpty &&
-                    (!widget.isDesktop || !_hovered))
+                    !showHoverDock)
                   Positioned(
                     left: 0,
                     right: 0,
@@ -1035,6 +1268,47 @@ class _EditorialRecipeCardState extends State<_EditorialRecipeCard> {
                     ),
                   ),
 
+                // 视觉检索命中时：左上角匹配度 / 平替徽标 + 底部 5 色主色谱条
+                if (widget.visualHit != null) ...[
+                  Positioned(
+                    top: 10,
+                    left: 10,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3.5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: widget.isInverseMode
+                            ? c.celadon
+                            : const Color(0xCC1C1A17),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        widget.isInverseMode
+                            ? '低画师重合 · 平替 ${(widget.visualHit!.visualScore * 100).round()}%'
+                            : '视觉 ${(widget.visualHit!.visualScore * 100).round()}%',
+                        style: StyleLoomTheme.monoStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          color: const Color(0xFFFFFEFA),
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (widget.visualHit!.palette.isNotEmpty &&
+                      !showHoverDock)
+                    Positioned(
+                      left: 10,
+                      right: widget.isDesktop ? 10 : 42,
+                      bottom: 30,
+                      child: PaletteStripBar(
+                        palette: widget.visualHit!.palette,
+                        height: 6,
+                      ),
+                    ),
+                ],
+
                 // 移动端右下角轻量快捷菜单按钮
                 if (!widget.isDesktop)
                   Positioned(
@@ -1061,7 +1335,7 @@ class _EditorialRecipeCardState extends State<_EditorialRecipeCard> {
                   ),
 
                 // 桌面端悬停升起的宣纸/炭黑微胶囊操作坞
-                if (widget.isDesktop && _hovered)
+                if (showHoverDock)
                   Positioned(
                     left: 10,
                     right: 10,
@@ -1136,6 +1410,58 @@ class _EditorialRecipeCardState extends State<_EditorialRecipeCard> {
                                       ),
                                     ),
                                   ),
+                                  PopupMenuButton<String>(
+                                    tooltip: '织机与视觉发现',
+                                    padding: EdgeInsets.zero,
+                                    icon: Icon(
+                                      Icons.auto_fix_high_rounded,
+                                      size: 16,
+                                      color: c.accent,
+                                    ),
+                                    onOpened: () =>
+                                        setState(() => _menuOpen = true),
+                                    onCanceled: () {
+                                      if (mounted) {
+                                        setState(() => _menuOpen = false);
+                                      }
+                                    },
+                                    onSelected: (action) {
+                                      if (mounted) {
+                                        setState(() => _menuOpen = false);
+                                      }
+                                      switch (action) {
+                                        case 'loom':
+                                          widget.onAddToLoom();
+                                        case 'similar':
+                                          widget.onFindSimilar();
+                                        case 'inverse':
+                                          widget.onFindInverse();
+                                      }
+                                    },
+                                    itemBuilder: (_) => const [
+                                      PopupMenuItem(
+                                        value: 'loom',
+                                        child: Text(
+                                          '加入织机实验室',
+                                          style: TextStyle(fontSize: 12),
+                                        ),
+                                      ),
+                                      PopupMenuItem(
+                                        value: 'similar',
+                                        child: Text(
+                                          '找相近画风',
+                                          style: TextStyle(fontSize: 12),
+                                        ),
+                                      ),
+                                      PopupMenuItem(
+                                        value: 'inverse',
+                                        child: Text(
+                                          '找平替画师串（画师不同）',
+                                          style: TextStyle(fontSize: 12),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
                                   PopupMenuButton<(String, TargetSyntax)>(
                                     tooltip: '转语法后复制',
                                     padding: EdgeInsets.zero,
@@ -1144,7 +1470,17 @@ class _EditorialRecipeCardState extends State<_EditorialRecipeCard> {
                                       size: 16,
                                       color: c.ink,
                                     ),
+                                    onOpened: () =>
+                                        setState(() => _menuOpen = true),
+                                    onCanceled: () {
+                                      if (mounted) {
+                                        setState(() => _menuOpen = false);
+                                      }
+                                    },
                                     onSelected: (pair) {
+                                      if (mounted) {
+                                        setState(() => _menuOpen = false);
+                                      }
                                       if (pair.$1 == 'pos') {
                                         widget.onCopyPositive(pair.$2);
                                       } else {
@@ -1488,6 +1824,251 @@ class _EmptyWaterfallView extends StatelessWidget {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// 精巧可展开「色调与视觉发现」胶囊条
+class _VisualDiscoveryStrip extends StatelessWidget {
+  const _VisualDiscoveryStrip({
+    required this.controller,
+    required this.expanded,
+    required this.onToggleExpanded,
+    required this.onPickExternalImage,
+  });
+
+  final AppController controller;
+  final bool expanded;
+  final VoidCallback onToggleExpanded;
+  final VoidCallback onPickExternalImage;
+
+  static const _moods = [
+    ('warm', '暖色'),
+    ('cool', '冷色'),
+    ('muted', '低饱和'),
+    ('bright', '明亮'),
+    ('dark', '深暗'),
+  ];
+
+  static const _swatches = [
+    ('#C45630', '朱砂红'),
+    ('#2B4C7E', '靛蓝'),
+    ('#D49B38', '琥珀金'),
+    ('#2B6E5B', '青瓷绿'),
+    ('#A8B2C1', '冷月银'),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final c = EditorialColors.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(top: 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                InkWell(
+                  borderRadius: BorderRadius.circular(999),
+                  onTap: onToggleExpanded,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: expanded ? c.accentSoft : c.trough,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.palette_outlined,
+                          size: 14,
+                          color: expanded ? c.accent : c.muted,
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          '色调发现',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: expanded ? c.accent : c.ink,
+                          ),
+                        ),
+                        const SizedBox(width: 2),
+                        Icon(
+                          expanded
+                              ? Icons.expand_less_rounded
+                              : Icons.expand_more_rounded,
+                          size: 15,
+                          color: expanded ? c.accent : c.muted,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                if (expanded) ...[
+                  const SizedBox(width: 8),
+                  ..._moods.map((m) {
+                    final active = controller.activeMoodFilter == m.$1;
+                    return Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(999),
+                        onTap: () => controller.runMoodSearch(
+                          mood: active ? null : m.$1,
+                          targetHex: controller.activeColorHex,
+                        ),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: active ? c.accent : c.surface,
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: active ? c.accent : c.hairline,
+                            ),
+                          ),
+                          child: Text(
+                            m.$2,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: active
+                                  ? FontWeight.w700
+                                  : FontWeight.w500,
+                              color: active ? const Color(0xFFFFFEFA) : c.ink,
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  }),
+                  const SizedBox(width: 4),
+                  ..._swatches.map((sw) {
+                    final active = controller.activeColorHex == sw.$1;
+                    return Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: Tooltip(
+                        message: '${sw.$2} (${sw.$1})',
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(999),
+                          onTap: () => controller.runMoodSearch(
+                            mood: controller.activeMoodFilter,
+                            targetHex: active ? null : sw.$1,
+                          ),
+                          child: Container(
+                            width: 22,
+                            height: 22,
+                            decoration: BoxDecoration(
+                              color: parseHexColor(sw.$1),
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: active ? c.ink : c.surface,
+                                width: active ? 2.2 : 1.5,
+                              ),
+                              boxShadow: c.cardShadow,
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  }),
+                  const SizedBox(width: 4),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(999),
+                    onTap: onPickExternalImage,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 11,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: c.celadonSoft,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.image_search_rounded,
+                            size: 14,
+                            color: c.celadon,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            '以图搜画风',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: c.celadon,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _VisualSearchBanner extends StatelessWidget {
+  const _VisualSearchBanner({required this.controller});
+  final AppController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = EditorialColors.of(context);
+    final count = controller.visualSearchHits?.length ?? 0;
+    final isInverse = controller.activeVisualMode == 'inverse_artist';
+
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(top: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+      decoration: BoxDecoration(
+        color: isInverse ? c.celadonSoft : c.accentSoft,
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            isInverse ? Icons.shuffle_rounded : Icons.palette_rounded,
+            size: 16,
+            color: isInverse ? c.celadon : c.accent,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              controller.visualSearchLoading
+                  ? '正在检索视觉画风特征…'
+                  : '${controller.visualSearchLabel ?? '视觉检索'} · 命中 $count 张卡片',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: isInverse ? c.celadon : c.accent,
+              ),
+            ),
+          ),
+          TextButton(
+            onPressed: controller.clearVisualSearch,
+            child: const Text('清除筛选', style: TextStyle(fontSize: 12)),
+          ),
+        ],
       ),
     );
   }

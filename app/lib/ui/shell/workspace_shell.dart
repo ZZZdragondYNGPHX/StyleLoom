@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../state/app_controller.dart';
 import '../../theme/app_theme.dart';
 import '../inspector/spell_inspector_page.dart';
+import '../loom/loom_lab_page.dart';
 import '../recipe/recipe_detail_panel.dart';
 import '../schemas/schemas_page.dart';
 import '../snippets/snippets_page.dart';
@@ -27,6 +28,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
   bool _draggingOver = false;
   bool _editorScheduled = false;
   RawDialogRoute<void>? _recipeRoute;
+  Future<bool> Function()? _recipeCloseGuard;
   final TextEditingController _dockSearchCtrl = TextEditingController();
 
   @override
@@ -81,7 +83,11 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
               children: [
                 if (desktop)
                   GestureDetector(
-                    onTap: ctrl.closeRecipeDrawer,
+                    onTap: () async {
+                      final guard = _recipeCloseGuard;
+                      if (guard != null && !await guard()) return;
+                      ctrl.closeRecipeDrawer();
+                    },
                     child: BackdropFilter(
                       filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
                       child: const ColoredBox(color: Color(0x8A14120F)),
@@ -109,6 +115,8 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                               recipe: recipe,
                               isSpreadModal: desktop,
                               onClose: ctrl.closeRecipeDrawer,
+                              onRegisterCloseGuard: (guard) =>
+                                  _recipeCloseGuard = guard,
                             );
                           },
                         ),
@@ -148,6 +156,21 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
 
   Future<void> _handleDroppedFiles(DropDoneDetails details) async {
     if (details.files.isEmpty) return;
+    if (details.files.length >= 2) {
+      final paths = details.files
+          .map((f) => f.path)
+          .where((p) => p.isNotEmpty)
+          .toList();
+      if (paths.isNotEmpty && mounted) {
+        widget.controller.openArchaeologyWithPaths(paths);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('已将 ${paths.length} 个文件送入「织机 → 原图考古」批量扫描'),
+          ),
+        );
+        return;
+      }
+    }
     final file = details.files.first;
     final bytes = await file.readAsBytes();
     if (!mounted) return;
@@ -270,8 +293,8 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                     // 移动端悬浮毛玻璃胶囊导航栏
                     if (!isDesktop)
                       Positioned(
-                        left: 16,
-                        right: 16,
+                        left: 10,
+                        right: 10,
                         bottom: 12 + MediaQuery.paddingOf(context).bottom,
                         child: Center(
                           child: Material(
@@ -314,7 +337,8 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                               ),
                               const SizedBox(height: 8),
                               Text(
-                                '松开鼠标，在「透镜」中解析原图或 ComfyUI JSON',
+                                '松开鼠标：单图进入「透镜」解析，多图进入「织机 → 原图考古」',
+                                textAlign: TextAlign.center,
                                 style: StyleLoomTheme.serifStyle(
                                   fontSize: 16,
                                   fontWeight: FontWeight.w700,
@@ -351,6 +375,8 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         return SchemasPage(controller: ctrl, isDesktop: isDesktop);
       case 4:
         return SyncPage(controller: ctrl, isDesktop: isDesktop);
+      case 5:
+        return LoomLabPage(controller: ctrl, isDesktop: isDesktop);
       default:
         return WaterfallPage(
           controller: ctrl,
@@ -377,6 +403,7 @@ class _EditorialPillDock extends StatelessWidget {
     (2, '透镜'),
     (3, '底模'),
     (4, '云匣'),
+    (5, '织机'),
   ];
 
   @override
@@ -750,20 +777,21 @@ class _MobileFloatingNavPill extends StatelessWidget {
     (2, Icons.biotech_outlined, Icons.biotech_rounded, '透镜'),
     (3, Icons.tune_outlined, Icons.tune_rounded, '底模'),
     (4, Icons.cloud_sync_outlined, Icons.cloud_sync_rounded, '云匣'),
+    (5, Icons.auto_fix_high_outlined, Icons.auto_fix_high_rounded, '织机'),
   ];
 
   @override
   Widget build(BuildContext context) {
     final c = EditorialColors.of(context);
     return ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 420),
+      constraints: const BoxConstraints(maxWidth: 440),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(999),
         child: BackdropFilter(
           filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
           child: Container(
             height: 58,
-            padding: const EdgeInsets.symmetric(horizontal: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 4),
             decoration: BoxDecoration(
               color: c.surfaceGlass,
               borderRadius: BorderRadius.circular(999),
@@ -783,14 +811,16 @@ class _MobileFloatingNavPill extends StatelessWidget {
                       children: [
                         Icon(
                           selected ? item.$3 : item.$2,
-                          size: 19,
+                          size: 18,
                           color: selected ? c.accent : c.muted,
                         ),
                         const SizedBox(height: 2),
                         Text(
                           item.$4,
+                          maxLines: 1,
+                          overflow: TextOverflow.clip,
                           style: TextStyle(
-                            fontSize: 10.5,
+                            fontSize: 10,
                             fontWeight: selected
                                 ? FontWeight.w700
                                 : FontWeight.w500,

@@ -4,10 +4,13 @@ import 'package:file_selector/file_selector.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/core_models.dart';
+import '../../models/lab_models.dart';
 import '../../state/app_controller.dart';
 import '../../theme/app_theme.dart';
 import '../widgets/copy_helpers.dart';
+import '../widgets/curtain_compare_stage.dart';
 import '../widgets/prompt_capsule_editor.dart';
+import '../widgets/visual_dna_widgets.dart';
 import 'dynamic_schema_form.dart';
 
 class RecipeDetailPanel extends StatefulWidget {
@@ -17,12 +20,14 @@ class RecipeDetailPanel extends StatefulWidget {
     required this.recipe,
     required this.onClose,
     this.isSpreadModal = false,
+    this.onRegisterCloseGuard,
   });
 
   final AppController controller;
   final StyleRecipe recipe;
   final VoidCallback onClose;
   final bool isSpreadModal;
+  final void Function(Future<bool> Function()? guard)? onRegisterCloseGuard;
 
   @override
   State<RecipeDetailPanel> createState() => _RecipeDetailPanelState();
@@ -53,13 +58,35 @@ class _RecipeDetailPanelState extends State<RecipeDetailPanel> {
   double _curtainFraction = 0.5;
   bool _saving = false;
 
+  // 2.0 实时体检、视觉 DNA 与血缘谱系
+  LintReport? _lintReport;
+  int _lintReportVersion = -1;
+  bool _lintExpanded = false;
+  int _lintRequest = 0;
+  int _draftVersion = 0;
+  bool _isDirty = false;
+  bool _loadingRecipe = false;
+  int _editorRevision = 0;
+  VisualDna? _visualDna;
+  RecipeLineageReport? _lineage;
+  int _metaReq = 0;
+
   @override
   void initState() {
     super.initState();
-    _titleCtrl = TextEditingController();
-    _sourceCtrl = TextEditingController();
-    _notesCtrl = TextEditingController();
+    _titleCtrl = TextEditingController()..addListener(_onTextFieldEdited);
+    _sourceCtrl = TextEditingController()..addListener(_onTextFieldEdited);
+    _notesCtrl = TextEditingController()..addListener(_onTextFieldEdited);
     _loadFromRecipe(widget.recipe);
+    widget.onRegisterCloseGuard?.call(
+      () async => widget.recipe.id.isEmpty ? true : await _confirmLeaveIfDirty(),
+    );
+  }
+
+  void _onTextFieldEdited() {
+    if (_loadingRecipe) return;
+    _draftVersion++;
+    _isDirty = true;
   }
 
   @override
@@ -71,32 +98,186 @@ class _RecipeDetailPanelState extends State<RecipeDetailPanel> {
   }
 
   void _loadFromRecipe(StyleRecipe r) {
-    _titleCtrl.text = r.title;
-    _sourceCtrl.text = r.sourceUrl;
-    _notesCtrl.text = r.notes;
-    _schemaId = r.schemaId;
-    _posNodes = List.of(r.positiveNodes);
-    _posRaw = r.positiveRaw;
-    _negNodes = List.of(r.negativeNodes);
-    _negRaw = r.negativeRaw;
-    _params =
-        widget.controller
-            .schemaById(_schemaId)
-            ?.recipeParams(r.params, fillDefaults: false) ??
-        Map.of(r.params);
-    _tags = List.of(r.tags);
-    _images = List.of(r.images);
-    _favorite = r.favorite;
-    _rating = r.rating;
-    _activeImageIdx = 0;
-    _abCompareMode = false;
-    _abLeftIdx = 0;
-    _abRightIdx = _images.length > 1 ? 1 : 0;
-    _curtainFraction = 0.5;
+    _loadingRecipe = true;
+    try {
+      _titleCtrl.text = r.title;
+      _sourceCtrl.text = r.sourceUrl;
+      _notesCtrl.text = r.notes;
+      _schemaId = r.schemaId;
+      _posNodes = List.of(r.positiveNodes);
+      _posRaw = r.positiveRaw;
+      _negNodes = List.of(r.negativeNodes);
+      _negRaw = r.negativeRaw;
+      _params =
+          widget.controller
+              .schemaById(_schemaId)
+              ?.recipeParams(r.params, fillDefaults: false) ??
+          Map.of(r.params);
+      _tags = List.of(r.tags);
+      _images = List.of(r.images);
+      _favorite = r.favorite;
+      _rating = r.rating;
+      _activeImageIdx = 0;
+      _abCompareMode = false;
+      _abLeftIdx = 0;
+      _abRightIdx = _images.length > 1 ? 1 : 0;
+      _curtainFraction = 0.5;
+      _draftVersion++;
+      _isDirty = false;
+      _lintReport = null;
+      _lintReportVersion = -1;
+      _lintExpanded = false;
+      _visualDna = null;
+      _lineage = null;
+    } finally {
+      _loadingRecipe = false;
+    }
+    _refreshLint();
+    _refreshVisualAndLineage(r.id);
+  }
+
+  StyleRecipe _buildDraftRecipe() => StyleRecipe(
+    id: widget.recipe.id,
+    title: _titleCtrl.text.trim().isEmpty
+        ? '未命名画师串'
+        : _titleCtrl.text.trim(),
+    schemaId: _schemaId,
+    positiveNodes: _posNodes,
+    positiveRaw: _posRaw,
+    negativeNodes: _negNodes,
+    negativeRaw: _negRaw,
+    params: _params,
+    tags: _tags,
+    sourceUrl: _sourceCtrl.text.trim(),
+    notes: _notesCtrl.text.trim(),
+    rating: _rating,
+    favorite: _favorite,
+    images: _images,
+    createdAt: widget.recipe.createdAt,
+  );
+
+  Future<void> _refreshLint() async {
+    final req = ++_lintRequest;
+    final version = _draftVersion;
+    if (mounted && _lintReport != null && _lintReportVersion != version) {
+      setState(() {
+        _lintReport = null;
+        _lintReportVersion = -1;
+      });
+    }
+    final hasContent = widget.recipe.id.isNotEmpty ||
+        _posNodes.isNotEmpty ||
+        _posRaw.trim().isNotEmpty ||
+        _negNodes.isNotEmpty ||
+        _negRaw.trim().isNotEmpty;
+    if (!hasContent) {
+      if (mounted && _lintReport != null) {
+        setState(() {
+          _lintReport = null;
+          _lintReportVersion = -1;
+        });
+      }
+      return;
+    }
+    try {
+      final report =
+          await widget.controller.client.lintRecipe(_buildDraftRecipe());
+      if (!mounted || req != _lintRequest || version != _draftVersion) return;
+      setState(() {
+        _lintReport = report;
+        _lintReportVersion = version;
+      });
+    } catch (_) {
+      // Silently ignore in offline/mock test clients
+    }
+  }
+
+  Future<void> _refreshVisualAndLineage(String recipeId) async {
+    if (recipeId.isEmpty) return;
+    final req = ++_metaReq;
+    try {
+      final dna =
+          await widget.controller.client.getRecipeVisualFeatures(recipeId);
+      final lin = await widget.controller.client.getRecipeLineage(recipeId);
+      if (!mounted || req != _metaReq) return;
+      setState(() {
+        _visualDna = dna;
+        _lineage = lin;
+      });
+    } catch (_) {
+      // Silently ignore when cover absent or mock client
+    }
+  }
+
+  Future<void> _applyAutoFix() async {
+    final fixed = _lintReport?.suggestedFixedPositiveNodes;
+    if (fixed == null || _lintReportVersion != _draftVersion) return;
+    final version = _draftVersion;
+    final fixedNodes = List<PromptNode>.of(fixed);
+    final syntax =
+        widget.controller.schemaById(_schemaId)?.defaultSyntax ??
+            PromptSyntax.sdParens;
+    final nextRaw =
+        await widget.controller.client.nodesToRaw(fixedNodes, syntax);
+    if (!mounted || _draftVersion != version) return;
+    setState(() {
+      _posNodes = fixedNodes;
+      _posRaw = nextRaw;
+      _lintReport = null;
+      _lintReportVersion = -1;
+      _draftVersion++;
+      _editorRevision++;
+      _isDirty = true;
+    });
+    await _refreshLint();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('已应用安全体检修复（已停用重复/重叠词条）')),
+    );
+  }
+
+  Future<void> _handleClose() async {
+    if (!await _confirmLeaveIfDirty()) return;
+    if (!mounted) return;
+    widget.onClose();
+  }
+
+  Future<bool> _confirmLeaveIfDirty() async {
+    if (!_isDirty) return true;
+    final c = EditorialColors.of(context);
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: c.surface,
+        title: const Text('有未保存的更改'),
+        content: const Text('当前画师串存在未保存的编辑，前往其他页面前是否先保存？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'cancel'),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'discard'),
+            child: const Text('放弃更改'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, 'save'),
+            child: const Text('保存并前往'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return false;
+    if (choice == 'save') {
+      final saved = await _save();
+      return saved && mounted;
+    }
+    return choice == 'discard';
   }
 
   @override
   void dispose() {
+    widget.onRegisterCloseGuard?.call(null);
     _titleCtrl.dispose();
     _sourceCtrl.dispose();
     _notesCtrl.dispose();
@@ -111,7 +292,10 @@ class _RecipeDetailPanelState extends State<RecipeDetailPanel> {
     setState(() {
       _schemaId = newSchemaId;
       _params = nextParams;
+      _draftVersion++;
+      _isDirty = true;
     });
+    _refreshLint();
   }
 
   Future<void> _pickAndAddImages() async {
@@ -130,6 +314,8 @@ class _RecipeDetailPanelState extends State<RecipeDetailPanel> {
     if (mounted) {
       setState(() {
         _images.addAll(added);
+        _draftVersion++;
+        _isDirty = true;
         if (_images.isNotEmpty) {
           _activeImageIdx = _images.length - 1;
           if (_images.length >= 2 && _abRightIdx == 0) {
@@ -140,8 +326,8 @@ class _RecipeDetailPanelState extends State<RecipeDetailPanel> {
     }
   }
 
-  Future<void> _save() async {
-    if (_saving) return;
+  Future<bool> _save() async {
+    if (_saving) return false;
     setState(() => _saving = true);
     try {
       final recipe = StyleRecipe(
@@ -165,14 +351,17 @@ class _RecipeDetailPanelState extends State<RecipeDetailPanel> {
       );
       await widget.controller.saveRecipe(recipe);
       if (mounted) {
+        _isDirty = false;
         ScaffoldMessenger.of(context)
             .showSnackBar(const SnackBar(content: Text('已保存画师串预设')));
       }
+      return true;
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text('保存失败：$e')));
       }
+      return false;
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -274,6 +463,8 @@ class _RecipeDetailPanelState extends State<RecipeDetailPanel> {
       ),
     );
     if (target == null) return;
+    if (widget.recipe.id.isNotEmpty && !await _confirmLeaveIfDirty()) return;
+    if (!mounted) return;
     final curId = widget.controller.selectedRecipe?.id ?? widget.recipe.id;
     if (curId.isEmpty) return;
     await widget.controller.cloneRecipeToSchema(curId, target.id);
@@ -507,6 +698,8 @@ class _RecipeDetailPanelState extends State<RecipeDetailPanel> {
                           final item = _images.removeAt(activeIdx);
                           _images.insert(0, item);
                           _activeImageIdx = 0;
+                          _draftVersion++;
+                          _isDirty = true;
                         });
                       },
                       child: Container(
@@ -536,6 +729,8 @@ class _RecipeDetailPanelState extends State<RecipeDetailPanel> {
                       _images.removeAt(activeIdx);
                       _activeImageIdx = 0;
                       _abCompareMode = false;
+                      _draftVersion++;
+                      _isDirty = true;
                     });
                   },
                   icon: Icon(
@@ -601,7 +796,7 @@ class _RecipeDetailPanelState extends State<RecipeDetailPanel> {
                     ),
                   )
                 : (_abCompareMode && _images.length >= 2)
-                ? _CurtainCompareStage(
+                ? CurtainCompareStage(
                     leftFile: File(
                       widget.controller.client.resolveVaultPath(
                         _images[leftIdx].blobRelPath,
@@ -831,7 +1026,11 @@ class _RecipeDetailPanelState extends State<RecipeDetailPanel> {
               _favorite ? Icons.star_rounded : Icons.star_border_rounded,
               color: _favorite ? c.accent : c.muted,
             ),
-            onPressed: () => setState(() => _favorite = !_favorite),
+            onPressed: () => setState(() {
+              _favorite = !_favorite;
+              _draftVersion++;
+              _isDirty = true;
+            }),
           ),
           if (!isNew)
             IconButton(
@@ -858,7 +1057,7 @@ class _RecipeDetailPanelState extends State<RecipeDetailPanel> {
             tooltip: '关闭面板',
             visualDensity: VisualDensity.compact,
             icon: Icon(Icons.close_rounded, color: c.muted),
-            onPressed: widget.onClose,
+            onPressed: _handleClose,
           ),
         ],
       ),
@@ -945,10 +1144,21 @@ class _RecipeDetailPanelState extends State<RecipeDetailPanel> {
                 hintText: '例如：厚涂冷光赛博串 / Ask 混搭风',
               ),
             ),
+            if (_lintReport != null) ...[
+              const SizedBox(height: 12),
+              _LintHealthBar(
+                report: _lintReport!,
+                expanded: _lintExpanded,
+                onToggle: () => setState(() => _lintExpanded = !_lintExpanded),
+                onAutoFix: _lintReport!.suggestedFixedPositiveNodes == null
+                    ? null
+                    : () => runActionWithFeedback(context, _applyAutoFix),
+              ),
+            ],
             const SizedBox(height: 16),
             PromptCapsuleEditor(
               key: ValueKey(
-                '${widget.recipe.id}_${widget.recipe.updatedAt}_positive',
+                '${widget.recipe.id}_${widget.recipe.updatedAt}_positive_$_editorRevision',
               ),
               label: '正面提示词',
               client: widget.controller.client,
@@ -960,7 +1170,10 @@ class _RecipeDetailPanelState extends State<RecipeDetailPanel> {
                 setState(() {
                   _posNodes = nodes;
                   _posRaw = raw;
+                  _draftVersion++;
+                  _isDirty = true;
                 });
+                _refreshLint();
               },
             ),
             const SizedBox(height: 18),
@@ -978,7 +1191,10 @@ class _RecipeDetailPanelState extends State<RecipeDetailPanel> {
                 setState(() {
                   _negNodes = nodes;
                   _negRaw = raw;
+                  _draftVersion++;
+                  _isDirty = true;
                 });
+                _refreshLint();
               },
             ),
           ],
@@ -1031,7 +1247,14 @@ class _RecipeDetailPanelState extends State<RecipeDetailPanel> {
                 values: _params,
                 samplingOptions: widget.controller.samplingOptions,
                 onAddSamplingOption: widget.controller.rememberSamplingOption,
-                onChanged: (next) => setState(() => _params = next),
+                onChanged: (next) {
+                  setState(() {
+                    _params = next;
+                    _draftVersion++;
+                    _isDirty = true;
+                  });
+                  _refreshLint();
+                },
               ),
           ],
         );
@@ -1066,7 +1289,11 @@ class _RecipeDetailPanelState extends State<RecipeDetailPanel> {
                             (t) => InputChip(
                               backgroundColor: c.surface,
                               label: Text('#$t'),
-                              onDeleted: () => setState(() => _tags.remove(t)),
+                              onDeleted: () => setState(() {
+                                _tags.remove(t);
+                                _draftVersion++;
+                                _isDirty = true;
+                              }),
                             ),
                           )
                           .toList(),
@@ -1086,7 +1313,11 @@ class _RecipeDetailPanelState extends State<RecipeDetailPanel> {
                           onSubmitted: (v) {
                             final clean = v.trim();
                             if (clean.isNotEmpty && !_tags.contains(clean)) {
-                              setState(() => _tags.add(clean));
+                              setState(() {
+                                _tags.add(clean);
+                                _draftVersion++;
+                                _isDirty = true;
+                              });
                             }
                             _tagCtrl.clear();
                           },
@@ -1097,7 +1328,11 @@ class _RecipeDetailPanelState extends State<RecipeDetailPanel> {
                         onPressed: () {
                           final clean = _tagCtrl.text.trim();
                           if (clean.isNotEmpty && !_tags.contains(clean)) {
-                            setState(() => _tags.add(clean));
+                            setState(() {
+                              _tags.add(clean);
+                              _draftVersion++;
+                              _isDirty = true;
+                            });
                           }
                           _tagCtrl.clear();
                         },
@@ -1122,6 +1357,31 @@ class _RecipeDetailPanelState extends State<RecipeDetailPanel> {
             ),
             if (widget.recipe.id.isNotEmpty) ...[
               const SizedBox(height: 16),
+              _VisualDnaCard(
+                dna: _visualDna,
+                onFindInverse: _visualDna == null
+                    ? null
+                    : () async {
+                        if (!await _confirmLeaveIfDirty() || !mounted) return;
+                        final target =
+                            widget.controller.selectedRecipe ?? widget.recipe;
+                        await widget.controller.runInverseArtistSearch(target);
+                      },
+                onSendToLoom: () async {
+                  if (!await _confirmLeaveIfDirty() || !mounted) return;
+                  widget.controller
+                      .openLoomWithRecipe(widget.recipe.id, tab: 2);
+                },
+              ),
+              const SizedBox(height: 14),
+              _RecipeLineageCard(
+                lineage: _lineage,
+                onOpenRecipe: (id) async {
+                  if (!await _confirmLeaveIfDirty() || !mounted) return;
+                  await widget.controller.openRecipeById(id);
+                },
+              ),
+              const SizedBox(height: 14),
               Container(
                 padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
@@ -1209,137 +1469,395 @@ class _StageVariantDropdown extends StatelessWidget {
   }
 }
 
-/// 可左右拖动分割线的 A/B 双图拉帘对比器
-class _CurtainCompareStage extends StatelessWidget {
-  const _CurtainCompareStage({
-    required this.leftFile,
-    required this.rightFile,
-    required this.leftLabel,
-    required this.rightLabel,
-    required this.fraction,
-    required this.onFractionChanged,
+class _LintHealthBar extends StatelessWidget {
+  const _LintHealthBar({
+    required this.report,
+    required this.expanded,
+    required this.onToggle,
+    this.onAutoFix,
   });
 
-  final File leftFile;
-  final File rightFile;
-  final String leftLabel;
-  final String rightLabel;
-  final double fraction;
-  final ValueChanged<double> onFractionChanged;
+  final LintReport report;
+  final bool expanded;
+  final VoidCallback onToggle;
+  final VoidCallback? onAutoFix;
 
   @override
   Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (_, box) {
-        final width = box.maxWidth <= 0 ? 1.0 : box.maxWidth;
-        final dividerX = width * fraction.clamp(0.05, 0.95);
-        return GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onHorizontalDragUpdate: (details) {
-            final next = (details.localPosition.dx / width).clamp(0.05, 0.95);
-            onFractionChanged(next);
-          },
-          onTapDown: (details) {
-            final next = (details.localPosition.dx / width).clamp(0.05, 0.95);
-            onFractionChanged(next);
-          },
-          child: ClipRRect(
+    final c = EditorialColors.of(context);
+    final issueCount = report.diagnostics.length;
+    final clean = issueCount == 0;
+    final bg = clean
+        ? c.celadonSoft
+        : (report.hasErrors ? c.accentSoft : c.warnSoft);
+    final fg = clean ? c.celadon : (report.hasErrors ? c.accent : c.warn);
+
+    final summary = clean
+        ? '${report.artistCount} 位画师 · 有效集中度 ${report.effectiveArtistCount.toStringAsFixed(2)} · 体检通过'
+        : '${report.artistCount} 位画师 · 有效集中度 ${report.effectiveArtistCount.toStringAsFixed(2)} · 发现 $issueCount 项提醒';
+
+    return Container(
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          InkWell(
             borderRadius: BorderRadius.circular(14),
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                Image.file(rightFile, fit: BoxFit.contain),
-                ClipRect(
-                  clipper: _LeftCurtainClipper(fraction),
-                  child: Image.file(leftFile, fit: BoxFit.contain),
-                ),
-                Positioned(
-                  left: dividerX - 1,
-                  top: 0,
-                  bottom: 0,
-                  child: Container(
-                    width: 2,
-                    color: const Color(0xEBFFFEFA),
+            onTap: onToggle,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+              child: Row(
+                children: [
+                  Icon(
+                    clean
+                        ? Icons.verified_outlined
+                        : Icons.health_and_safety_outlined,
+                    size: 16,
+                    color: fg,
                   ),
-                ),
-                Positioned(
-                  left: dividerX - 17,
-                  top: (box.maxHeight / 2) - 17,
-                  child: Container(
-                    width: 34,
-                    height: 34,
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFFFFEFA),
-                      shape: BoxShape.circle,
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withValues(alpha: 0.45),
-                          blurRadius: 12,
+                  const SizedBox(width: 7),
+                  Expanded(
+                    child: Text(
+                      summary,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: fg,
+                      ),
+                    ),
+                  ),
+                  if (onAutoFix != null && !expanded)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 4),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(999),
+                        onTap: onAutoFix,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: c.surface,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            '一键安全修复',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              color: c.accent,
+                            ),
+                          ),
                         ),
-                      ],
+                      ),
                     ),
-                    alignment: Alignment.center,
-                    child: const Icon(
-                      Icons.compare_arrows_rounded,
-                      size: 18,
-                      color: Color(0xFF1C1A17),
-                    ),
+                  Icon(
+                    expanded
+                        ? Icons.expand_less_rounded
+                        : Icons.expand_more_rounded,
+                    size: 17,
+                    color: fg,
                   ),
-                ),
-                Positioned(
-                  left: 10,
-                  top: 10,
-                  child: _CurtainBadge(label: leftLabel),
-                ),
-                Positioned(
-                  right: 10,
-                  top: 10,
-                  child: _CurtainBadge(label: rightLabel),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
-        );
-      },
+          if (expanded) ...[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (clean)
+                    Text(
+                      '画师权重分布均衡，无重复、冲突或内置质量词重叠问题。',
+                      style: TextStyle(fontSize: 12, color: c.muted),
+                    )
+                  else
+                    ...report.diagnostics.map((d) {
+                      final dColor = d.severity == 'error'
+                          ? c.accent
+                          : (d.severity == 'warning' ? c.warn : c.celadon);
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 7),
+                        child: Container(
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: c.surface,
+                            borderRadius: BorderRadius.circular(11),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Icon(
+                                    d.severity == 'error'
+                                        ? Icons.error_outline_rounded
+                                        : Icons.warning_amber_rounded,
+                                    size: 14,
+                                    color: dColor,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: Text(
+                                      d.title,
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: dColor,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                d.message,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: c.ink,
+                                  height: 1.4,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    }),
+                  if (onAutoFix != null) ...[
+                    const SizedBox(height: 4),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: FilledButton.icon(
+                        onPressed: onAutoFix,
+                        icon: const Icon(Icons.auto_fix_high_rounded, size: 15),
+                        label: const Text('一键安全修复'),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 }
 
-class _CurtainBadge extends StatelessWidget {
-  const _CurtainBadge({required this.label});
-  final String label;
+class _VisualDnaCard extends StatelessWidget {
+  const _VisualDnaCard({
+    required this.dna,
+    required this.onFindInverse,
+    required this.onSendToLoom,
+  });
+
+  final VisualDna? dna;
+  final VoidCallback? onFindInverse;
+  final VoidCallback onSendToLoom;
 
   @override
   Widget build(BuildContext context) {
+    final c = EditorialColors.of(context);
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+      padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: const Color(0xBF14120F),
-        borderRadius: BorderRadius.circular(999),
+        color: c.trough,
+        borderRadius: BorderRadius.circular(14),
       ),
-      child: Text(
-        label,
-        style: const TextStyle(
-          fontSize: 11,
-          fontWeight: FontWeight.w600,
-          color: Color(0xFFF3EFE7),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            '视觉画风 DNA',
+            style: StyleLoomTheme.serifStyle(
+              fontSize: 14.5,
+              fontWeight: FontWeight.w700,
+              color: c.ink,
+            ),
+          ),
+          const SizedBox(height: 8),
+          if (dna == null)
+            Text(
+              '添加封面样张并保存后，将自动提取 5 色主色谱与 6 维视觉雷达。',
+              style: TextStyle(fontSize: 12, color: c.muted),
+            )
+          else ...[
+            PaletteStripBar(
+              palette: dna!.palette,
+              height: 12,
+              showLabels: true,
+            ),
+            const SizedBox(height: 12),
+            Center(
+              child: VisualDnaRadarChart(radar: dna!.radar, size: 184),
+            ),
+          ],
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              if (onFindInverse != null)
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(backgroundColor: c.surface),
+                  onPressed: onFindInverse,
+                  icon: const Icon(Icons.shuffle_rounded, size: 15),
+                  label: const Text('找平替画师串'),
+                ),
+              FilledButton.tonalIcon(
+                onPressed: onSendToLoom,
+                icon: const Icon(Icons.science_rounded, size: 15),
+                label: const Text('送入织机拆解'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _RecipeLineageCard extends StatelessWidget {
+  const _RecipeLineageCard({
+    required this.lineage,
+    required this.onOpenRecipe,
+  });
+
+  final RecipeLineageReport? lineage;
+  final ValueChanged<String> onOpenRecipe;
+
+  String _opLabel(String op) => switch (op) {
+    'blend' => '画风炼金',
+    'ablation' => '消融实验',
+    'sweep' => '参数扫描',
+    'archaeology' => '原图考古',
+    'manual_fork' => '对照织入',
+    _ => op,
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final c = EditorialColors.of(context);
+    final report = lineage;
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: c.trough,
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            '血缘溯源',
+            style: StyleLoomTheme.serifStyle(
+              fontSize: 14.5,
+              fontWeight: FontWeight.w700,
+              color: c.ink,
+            ),
+          ),
+          const SizedBox(height: 8),
+          if (report == null || report.isEmpty)
+            Text(
+              '当前卡片暂无派生父卡或子卡记录；通过「织机」炼金、消融或对照织入保存的新卡将自动记录血缘。',
+              style: TextStyle(fontSize: 12, color: c.muted, height: 1.4),
+            )
+          else ...[
+            if (report.parents.isNotEmpty) ...[
+              Text(
+                '派生自（父卡）',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: c.muted,
+                ),
+              ),
+              const SizedBox(height: 6),
+              ...report.parents.map((link) => _buildLinkTile(context, c, link)),
+            ],
+            if (report.children.isNotEmpty) ...[
+              if (report.parents.isNotEmpty) const SizedBox(height: 8),
+              Text(
+                '派生出（子卡）',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: c.muted,
+                ),
+              ),
+              const SizedBox(height: 6),
+              ...report.children
+                  .map((link) => _buildLinkTile(context, c, link)),
+            ],
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildLinkTile(
+    BuildContext context,
+    EditorialColors c,
+    LineageLink link,
+  ) {
+    final ratioStr = link.ratio == null
+        ? ''
+        : ' · ${(link.ratio! * 100).round()}%';
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: link.deleted ? null : () => onOpenRecipe(link.recipeId),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            color: c.surface,
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: c.celadonSoft,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  '${_opLabel(link.operation)}$ratioStr',
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                    color: c.celadon,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  link.title.isEmpty ? '未命名画师串' : link.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: link.deleted ? c.muted : c.ink,
+                  ),
+                ),
+              ),
+              if (!link.deleted)
+                Icon(Icons.chevron_right_rounded, size: 16, color: c.muted),
+            ],
+          ),
         ),
       ),
     );
-  }
-}
-
-class _LeftCurtainClipper extends CustomClipper<Rect> {
-  const _LeftCurtainClipper(this.fraction);
-  final double fraction;
-
-  @override
-  Rect getClip(Size size) {
-    return Rect.fromLTWH(0, 0, size.width * fraction.clamp(0.05, 0.95), size.height);
-  }
-
-  @override
-  bool shouldReclip(covariant _LeftCurtainClipper oldClipper) {
-    return oldClipper.fraction != fraction;
   }
 }

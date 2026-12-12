@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/core_models.dart';
+import '../../models/lab_models.dart';
 import '../../state/app_controller.dart';
 import '../../theme/app_theme.dart';
 import '../widgets/copy_helpers.dart';
@@ -23,6 +24,205 @@ class SnippetsPage extends StatefulWidget {
 class _SnippetsPageState extends State<SnippetsPage> {
   String _query = '';
   String? _category;
+  final Map<String, SnippetImpactReport> _impacts = {};
+  final Set<String> _loadingImpacts = {};
+  int _impactEpoch = 0;
+  List<PromptSnippet>? _lastSnippetsRef;
+  List<StyleRecipe>? _lastRecipesRef;
+
+  @override
+  void initState() {
+    super.initState();
+    _lastSnippetsRef = widget.controller.snippets;
+    _lastRecipesRef = widget.controller.recipes;
+    widget.controller.addListener(_onControllerChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant SnippetsPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.controller, widget.controller)) {
+      oldWidget.controller.removeListener(_onControllerChanged);
+      widget.controller.addListener(_onControllerChanged);
+      _invalidateImpacts();
+      _lastSnippetsRef = widget.controller.snippets;
+      _lastRecipesRef = widget.controller.recipes;
+    } else {
+      _checkControllerListsChanged();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_onControllerChanged);
+    super.dispose();
+  }
+
+  void _onControllerChanged() {
+    if (!mounted) return;
+    if (_checkControllerListsChanged()) {
+      setState(() {});
+    }
+  }
+
+  bool _checkControllerListsChanged() {
+    final curSnippets = widget.controller.snippets;
+    final curRecipes = widget.controller.recipes;
+    if (!identical(_lastSnippetsRef, curSnippets) ||
+        !identical(_lastRecipesRef, curRecipes)) {
+      _lastSnippetsRef = curSnippets;
+      _lastRecipesRef = curRecipes;
+      _invalidateImpacts();
+      return true;
+    }
+    return false;
+  }
+
+  void _invalidateImpacts() {
+    _impactEpoch++;
+    _impacts.clear();
+    _loadingImpacts.clear();
+  }
+
+  void _ensureImpactLoaded(String snippetId) {
+    if (snippetId.isEmpty ||
+        _impacts.containsKey(snippetId) ||
+        _loadingImpacts.contains(snippetId)) {
+      return;
+    }
+    final epoch = _impactEpoch;
+    _loadingImpacts.add(snippetId);
+    widget.controller.client.snippetImpact(snippetId).then((report) {
+      if (epoch != _impactEpoch) return;
+      _loadingImpacts.remove(snippetId);
+      if (!mounted) return;
+      setState(() => _impacts[snippetId] = report);
+    }).catchError((_) {
+      if (epoch == _impactEpoch) {
+        _loadingImpacts.remove(snippetId);
+      }
+    });
+  }
+
+  Future<void> _showImpactDialog(
+    PromptSnippet snippet,
+    SnippetImpactReport report,
+  ) async {
+    final c = EditorialColors.of(context);
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: c.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(22),
+          side: BorderSide(color: c.hairline),
+        ),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 440, maxHeight: 480),
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  '积木引用影响面 · ${snippet.name}',
+                  style: StyleLoomTheme.serifStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w700,
+                    color: c.ink,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  report.affectedCount == 0
+                      ? '当前尚未被画册卡片引用，可安全编辑或删除。'
+                      : '共有 ${report.affectedCount} 张画册卡片直接或嵌套引用了该积木：',
+                  style: TextStyle(fontSize: 12.5, color: c.muted),
+                ),
+                const SizedBox(height: 12),
+                if (report.recipes.isNotEmpty)
+                  Flexible(
+                    child: ListView.separated(
+                      shrinkWrap: true,
+                      itemCount: report.recipes.length,
+                      separatorBuilder: (_, _) => const SizedBox(height: 6),
+                      itemBuilder: (_, idx) {
+                        final ref = report.recipes[idx];
+                        final schemaName = widget.controller
+                                .schemaById(ref.schemaId)
+                                ?.modelName ??
+                            ref.schemaId;
+                        return InkWell(
+                          borderRadius: BorderRadius.circular(12),
+                          onTap: () {
+                            Navigator.pop(ctx);
+                            widget.controller.openRecipeById(ref.recipeId);
+                          },
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 10,
+                            ),
+                            decoration: BoxDecoration(
+                              color: c.trough,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        ref.title.isEmpty
+                                            ? '未命名画师串'
+                                            : ref.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontWeight: FontWeight.w600,
+                                          color: c.ink,
+                                        ),
+                                      ),
+                                      Text(
+                                        schemaName,
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          color: c.muted,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                Icon(
+                                  Icons.open_in_new_rounded,
+                                  size: 16,
+                                  color: c.accent,
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                const SizedBox(height: 12),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton(
+                    onPressed: () => Navigator.pop(ctx),
+                    child: const Text('关闭'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 
   Future<void> _openEditor([PromptSnippet? existing]) async {
     final c = EditorialColors.of(context);
@@ -198,6 +398,7 @@ class _SnippetsPageState extends State<SnippetsPage> {
       ),
     );
     if (saved == true && mounted) {
+      setState(_invalidateImpacts);
       ScaffoldMessenger.of(context)
           .showSnackBar(const SnackBar(content: Text('已保存提示词预设片段')));
     }
@@ -407,17 +608,28 @@ class _SnippetsPageState extends State<SnippetsPage> {
                                   crossAxisCount: colCount,
                                   mainAxisSpacing: 16,
                                   crossAxisSpacing: 16,
-                                  mainAxisExtent: 206,
+                                  mainAxisExtent: 218,
                                 ),
                             itemCount: filtered.length,
                             itemBuilder: (_, idx) {
                               final sn = filtered[idx];
+                              _ensureImpactLoaded(sn.id);
+                              final impact = _impacts[sn.id];
                               return _SnippetEditorialCard(
                                 snippet: sn,
+                                impact: impact,
+                                onShowImpact: impact == null
+                                    ? null
+                                    : () => _showImpactDialog(sn, impact),
                                 onEdit: () => _openEditor(sn),
                                 onDelete: () => runActionWithFeedback(
                                   context,
-                                  () => widget.controller.deleteSnippet(sn.id),
+                                  () async {
+                                    await widget.controller.deleteSnippet(sn.id);
+                                    if (mounted) {
+                                      setState(_invalidateImpacts);
+                                    }
+                                  },
                                 ),
                                 onCopy: (target) async {
                                   final nodes = sn.nodes.isNotEmpty
@@ -495,12 +707,16 @@ class _FilterPill extends StatelessWidget {
 class _SnippetEditorialCard extends StatelessWidget {
   const _SnippetEditorialCard({
     required this.snippet,
+    this.impact,
+    this.onShowImpact,
     required this.onEdit,
     required this.onDelete,
     required this.onCopy,
   });
 
   final PromptSnippet snippet;
+  final SnippetImpactReport? impact;
+  final VoidCallback? onShowImpact;
   final VoidCallback onEdit;
   final VoidCallback onDelete;
   final Future<void> Function(TargetSyntax target) onCopy;
@@ -617,13 +833,46 @@ class _SnippetEditorialCard extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 10),
-          Align(
-            alignment: Alignment.centerRight,
-            child: SyntaxCopyButtons(
-              label: '片段',
-              compact: true,
-              onCopy: onCopy,
-            ),
+          Row(
+            children: [
+              if (impact != null)
+                Flexible(
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(999),
+                    onTap: onShowImpact,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 9,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: impact!.affectedCount > 0
+                            ? c.accentSoft
+                            : c.trough,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        '被 ${impact!.affectedCount} 张卡片引用',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: impact!.affectedCount > 0
+                              ? c.accent
+                              : c.muted,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              const Spacer(),
+              SyntaxCopyButtons(
+                label: '片段',
+                compact: true,
+                onCopy: onCopy,
+              ),
+            ],
           ),
         ],
       ),

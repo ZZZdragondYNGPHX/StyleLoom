@@ -8,6 +8,7 @@ import 'package:ffi/ffi.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../models/core_models.dart';
+import '../models/lab_models.dart';
 
 typedef _InvokeJsonNative = Pointer<Utf8> Function(Pointer<Utf8> request);
 typedef _InvokeJsonDart = Pointer<Utf8> Function(Pointer<Utf8> request);
@@ -419,5 +420,221 @@ class StyleLoomClient {
       'config': config.toJson(),
     }) as Map<String, dynamic>;
     return SyncReport.fromJson(data);
+  }
+
+  // ===== StyleLoom 2.0 Lab & Visual Intelligence FFI =====
+
+  Future<ResolvedPrompt> analyzePrompt({
+    required List<PromptNode> nodes,
+    required String schemaId,
+    String side = 'positive',
+  }) async {
+    final data = await _invoke({
+      'op': 'analyze_prompt',
+      'vault_dir': vaultDir,
+      'nodes': nodes.map((n) => n.toJson()).toList(),
+      'schema_id': schemaId,
+      'side': side,
+    }) as Map<String, dynamic>;
+    return ResolvedPrompt.fromJson(data);
+  }
+
+  Future<LintReport> lintRecipe(StyleRecipe recipe) async {
+    final data = await _invoke({
+      'op': 'lint_recipe',
+      'vault_dir': vaultDir,
+      'recipe': recipe.toJson(),
+    }) as Map<String, dynamic>;
+    return LintReport.fromJson(data);
+  }
+
+  Future<BlendPreviewResult> blendPreview(BlendRequest spec) async {
+    final data = await _invoke({
+      'op': 'blend_preview',
+      'vault_dir': vaultDir,
+      'spec': spec.toJson(),
+    }) as Map<String, dynamic>;
+    return BlendPreviewResult.fromJson(data);
+  }
+
+  Future<RecipeDiffResult> diffRecipes({
+    required String recipeAId,
+    required String recipeBId,
+  }) async {
+    final data = await _invoke({
+      'op': 'diff_recipes',
+      'vault_dir': vaultDir,
+      'recipe_a_id': recipeAId,
+      'recipe_b_id': recipeBId,
+    }) as Map<String, dynamic>;
+    return RecipeDiffResult.fromJson(data);
+  }
+
+  Future<SweepPreviewResult> sweepPreview({
+    required String baseRecipeId,
+    required Map<String, dynamic> mode,
+    TargetSyntax? targetSyntax,
+    int? maxVariants,
+  }) async {
+    final data = await _invoke({
+      'op': 'sweep_preview',
+      'vault_dir': vaultDir,
+      'base_recipe_id': baseRecipeId,
+      'mode': mode,
+      if (targetSyntax != null) 'target_syntax': targetSyntax.wire,
+      'max_variants': ?maxVariants,
+    }) as Map<String, dynamic>;
+    return SweepPreviewResult.fromJson(data);
+  }
+
+  Future<VisualDna> getVisualFeatures(String sha256) async {
+    final data = await _invoke({
+      'op': 'get_visual_features',
+      'vault_dir': vaultDir,
+      'sha256': sha256,
+    }) as Map<String, dynamic>;
+    return VisualDna.fromJson(data);
+  }
+
+  Future<VisualDna?> getRecipeVisualFeatures(String recipeId) async {
+    final data = await _invoke({
+      'op': 'get_recipe_visual_features',
+      'vault_dir': vaultDir,
+      'recipe_id': recipeId,
+    });
+    if (data == null) return null;
+    return VisualDna.fromJson(Map<String, dynamic>.from(data as Map));
+  }
+
+  Future<List<VisualSearchHit>> visualSearch({
+    required String mode,
+    String? sourceRecipeId,
+    String? sourceSha256,
+    String? filePath,
+    String? dataB64,
+    String? mood,
+    String? targetHex,
+    String? platform,
+    String? schemaId,
+    int? limit,
+  }) async {
+    final data = await _invoke({
+      'op': 'visual_search',
+      'vault_dir': vaultDir,
+      'mode': mode,
+      'source_recipe_id': sourceRecipeId,
+      'source_sha256': sourceSha256,
+      'file_path': filePath,
+      'data_b64': dataB64,
+      'mood': mood,
+      'target_hex': targetHex,
+      'platform': platform,
+      'schema_id': schemaId,
+      'limit': limit,
+    }) as List;
+    return data
+        .map(
+          (e) => VisualSearchHit.fromJson(Map<String, dynamic>.from(e as Map)),
+        )
+        .toList();
+  }
+
+  Future<List<ArtistNodeSummary>> listArtistGraph({
+    String? platform,
+    String? schemaId,
+    String? query,
+    int? limit,
+  }) async {
+    final data = await _invoke({
+      'op': 'list_artist_graph',
+      'vault_dir': vaultDir,
+      'platform': platform,
+      'schema_id': schemaId,
+      'query': query,
+      'limit': limit,
+    }) as List;
+    return data
+        .map(
+          (e) =>
+              ArtistNodeSummary.fromJson(Map<String, dynamic>.from(e as Map)),
+        )
+        .toList();
+  }
+
+  Future<ArtistDetailReport> artistNeighbors({
+    required String artistKey,
+    String? platform,
+    String? schemaId,
+    int? limit,
+  }) async {
+    final data = await _invoke({
+      'op': 'artist_neighbors',
+      'vault_dir': vaultDir,
+      'artist_key': artistKey,
+      'platform': platform,
+      'schema_id': schemaId,
+      'limit': limit,
+    }) as Map<String, dynamic>;
+    return ArtistDetailReport.fromJson(data);
+  }
+
+  Future<SnippetImpactReport> snippetImpact(String snippetId) async {
+    final data = await _invoke({
+      'op': 'snippet_impact',
+      'vault_dir': vaultDir,
+      'snippet_id': snippetId,
+    }) as Map<String, dynamic>;
+    return SnippetImpactReport.fromJson(data);
+  }
+
+  Future<DerivedRecipeResult> saveDerivedRecipe({
+    required StyleRecipe recipe,
+    required String operation,
+    required List<DerivationParent> parents,
+    String? note,
+  }) async {
+    final data = await _invoke({
+      'op': 'save_derived_recipe',
+      'vault_dir': vaultDir,
+      'recipe': recipe.toJson(),
+      'operation': operation,
+      'parents': parents.map((p) => p.toJson()).toList(),
+      'note': note,
+    }) as Map<String, dynamic>;
+    return DerivedRecipeResult.fromJson(data);
+  }
+
+  Future<RecipeLineageReport> getRecipeLineage(String recipeId) async {
+    final data = await _invoke({
+      'op': 'get_recipe_lineage',
+      'vault_dir': vaultDir,
+      'recipe_id': recipeId,
+    }) as Map<String, dynamic>;
+    return RecipeLineageReport.fromJson(data);
+  }
+
+  Future<ArchaeologyReport> archaeologyScan({
+    required List<String> paths,
+    int? maxFiles,
+  }) async {
+    final data = await _invoke({
+      'op': 'archaeology_scan',
+      'vault_dir': vaultDir,
+      'paths': paths,
+      'max_files': ?maxFiles,
+    }) as Map<String, dynamic>;
+    return ArchaeologyReport.fromJson(data);
+  }
+
+  Future<(int indexedRecipes, int indexedImages)>
+      rebuildDerivedIndexes() async {
+    final data = await _invoke({
+      'op': 'rebuild_derived_indexes',
+      'vault_dir': vaultDir,
+    }) as Map<String, dynamic>;
+    return (
+      (data['indexed_recipes'] as num?)?.toInt() ?? 0,
+      (data['indexed_images'] as num?)?.toInt() ?? 0,
+    );
   }
 }
